@@ -1,0 +1,13 @@
+# A zstdmemfs on the directory that the instance is named after. For /srv/logs:
+#
+#   systemctl enable --now zstdmemfs@$(systemd-escape --path /srv/logs).service
+
+[Unit]
+Description=zstd-compressed in-memory file system on %f
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/zstdmemfs mount --allow-other --nice=10 %f
+
+[Install]
+WantedBy=multi-user.target
