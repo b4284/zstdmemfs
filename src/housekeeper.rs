@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fuser::{INodeNo, Notifier};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -41,6 +41,8 @@ struct Chores {
 
 /// How long to rest between rounds, as each goes through all files
 const REST: Duration = Duration::from_millis(100);
+/// How often to give memory back at most, as what is written next has to ask for it again
+const GIVE_BACK_EVERY: Duration = Duration::from_secs(1);
 
 impl Housekeeper {
     pub fn new(tree: Arc<RwLock<Tree>>, store: Arc<Store>, policy: Policy) -> Housekeeper {
@@ -79,6 +81,7 @@ impl Housekeeper {
     /// The kernel is told of removed names from here alone. It locks the directory for that,
     /// which it also does while it waits for an answer to a request.
     pub fn run(&self, notifier: &Notifier) {
+        let mut gave_back = Instant::now();
         loop {
             let due = self.remove_unused(0);
             let removed = std::mem::take(&mut self.chores.lock().removed);
@@ -88,12 +91,14 @@ impl Housekeeper {
                 let (parent, ino) = (INodeNo(name.parent), INodeNo(name.ino));
                 let _ = notifier.delete(parent, ino, &name.name);
             }
-            if self.store.has_much_to_give_back() {
+            if self.store.has_much_to_give_back() && gave_back.elapsed() >= GIVE_BACK_EVERY {
                 self.store.give_back();
+                gave_back = Instant::now();
             }
             thread::sleep(REST);
             let mut chores = self.chores.lock();
-            if !chores.wanted && chores.removed.is_empty() {
+            let done = chores.removed.is_empty() && !self.store.has_much_to_give_back();
+            if done && !chores.wanted {
                 match due {
                     Some(due) => drop(self.wake.wait_for(&mut chores, due)),
                     None => self.wake.wait(&mut chores),

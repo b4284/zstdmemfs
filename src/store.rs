@@ -44,8 +44,8 @@ pub struct Totals {
 #[derive(Default)]
 struct Memory {
     used: AtomicU64,
-    /// The most that was used since memory was last given back
-    peak: AtomicU64,
+    /// How much has been freed since memory was last given back
+    freed: AtomicU64,
 }
 
 impl Store {
@@ -103,17 +103,16 @@ impl Store {
         (BACKLOG_BYTES / self.block_size).clamp(threads * 2, threads * 8)
     }
 
-    /// Whether enough has been freed that the allocator should be asked to let go of it.
+    /// Whether enough has been freed that the allocator should be asked to let go of it. Some
+    /// is in use again by then, but how much is not known.
     pub fn has_much_to_give_back(&self) -> bool {
-        let used = self.used();
-        let freed = self.memory.peak.load(Relaxed).saturating_sub(used);
-        freed > (8 << 20) + used / 16
+        self.memory.freed.load(Relaxed) > (8 << 20) + self.used() / 64
     }
 
     /// Give memory that was freed back to the system. The allocator keeps what lies between
     /// blocks still in use, which can be most of it, until it is told not to.
     pub fn give_back(&self) {
-        self.memory.peak.store(self.used(), Relaxed);
+        self.memory.freed.store(0, Relaxed);
         #[cfg(target_env = "gnu")]
         // SAFETY: always safe to call
         unsafe {
@@ -215,17 +214,20 @@ pub struct Charge {
 
 impl Charge {
     fn resize(&mut self, bytes: usize) {
-        let before = self.memory.used.fetch_add(bytes as u64, Relaxed);
-        self.memory.used.fetch_sub(self.bytes as u64, Relaxed);
-        let now = before + bytes as u64 - self.bytes as u64;
-        self.memory.peak.fetch_max(now, Relaxed);
+        self.memory.used.fetch_add(bytes as u64, Relaxed);
+        self.release();
         self.bytes = bytes;
+    }
+
+    fn release(&self) {
+        self.memory.used.fetch_sub(self.bytes as u64, Relaxed);
+        self.memory.freed.fetch_add(self.bytes as u64, Relaxed);
     }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.memory.used.fetch_sub(self.bytes as u64, Relaxed);
+        self.release();
     }
 }
 
