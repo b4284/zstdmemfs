@@ -1,0 +1,269 @@
+//! An in-memory file system that keeps its contents zstd-compressed.
+
+mod file;
+mod fs;
+mod pool;
+mod priority;
+mod stats;
+mod store;
+mod tree;
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+use clap::{Args, Parser};
+use fuser::{Config, MountOption, Session, SessionACL, SessionUnmounter};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+
+use crate::fs::ZstdMemFs;
+use crate::pool::Pool;
+use crate::priority::{IoPriority, Priority};
+use crate::stats::Stats;
+use crate::store::Store;
+
+/// An in-memory file system that keeps its contents zstd-compressed.
+///
+/// Files are compressed in blocks, each by itself: reading anywhere in a file decompresses the
+/// blocks that are read and no others.
+#[derive(Parser)]
+#[command(version)]
+enum Command {
+    Mount(Mount),
+    Stat(Stat),
+}
+
+/// Mount a new, empty file system, and serve it until it is unmounted
+///
+/// Runs in the foreground. SIGINT and SIGTERM unmount, as umount(8) does. The contents are
+/// then gone.
+#[derive(Args)]
+struct Mount {
+    /// The directory to mount on. The root of the file system takes its owner and mode
+    mountpoint: PathBuf,
+
+    /// The most memory that contents may take, after compression: a number of bytes, with K, M,
+    /// G or T for a larger unit, or a percentage of all memory
+    #[arg(long, value_name = "SIZE", default_value = "50%", value_parser = parse_limit)]
+    size: u64,
+
+    /// Compress fast, and with a higher N faster yet but less. This is the default, with an N of
+    /// 1
+    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = "1", conflicts_with = "level")]
+    #[arg(value_parser = clap::value_parser!(i32).range(1..=131072))]
+    fast: Option<i32>,
+
+    /// Compress with one of the regular levels of zstd instead
+    #[arg(long, short, value_name = "N", value_parser = clap::value_parser!(i32).range(1..=22))]
+    level: Option<i32>,
+
+    /// How much to compress at a time: a power of two from 4K to 4M. Larger blocks compress
+    /// better, smaller ones are faster to seek to
+    #[arg(long, value_name = "SIZE", default_value = "128K", value_parser = parse_block_size)]
+    block_size: usize,
+
+    /// How many threads compress [default: one for each CPU]
+    #[arg(long, short = 'T', value_name = "N")]
+    #[arg(value_parser = clap::value_parser!(u16).range(1..=1024))]
+    threads: Option<u16>,
+
+    /// The nice value of the threads that compress, as nice(1) takes it
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    #[arg(value_parser = clap::value_parser!(i32).range(-20..=19))]
+    nice: Option<i32>,
+
+    /// The I/O priority of the threads that compress, as ionice(1) has it: idle,
+    /// best-effort[:LEVEL] or realtime[:LEVEL]. They do no I/O but for memory that is swapped
+    /// out
+    #[arg(long, value_name = "CLASS[:LEVEL]")]
+    ionice: Option<IoPriority>,
+
+    /// Let other users in, as far as the permissions of files do
+    #[arg(long)]
+    allow_other: bool,
+}
+
+/// Show how much a mounted file system holds, and in how much memory
+#[derive(Args)]
+struct Stat {
+    /// The mount point, or anything in it
+    path: PathBuf,
+
+    /// Print JSON, with sizes in bytes
+    #[arg(long)]
+    json: bool,
+}
+
+fn main() -> ExitCode {
+    let (path, result) = match Command::parse() {
+        Command::Mount(args) => (args.mountpoint.clone(), mount(&args)),
+        Command::Stat(args) => (args.path.clone(), stat(&args)),
+    };
+    if let Err(err) = result {
+        eprintln!("zstdmemfs: {}: {err}", path.display());
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn stat(args: &Stat) -> io::Result<()> {
+    let stats = Stats::of(&args.path)?;
+    if args.json {
+        println!("{}", stats.to_json());
+    } else {
+        print!("{stats}");
+    }
+    Ok(())
+}
+
+fn mount(args: &Mount) -> io::Result<()> {
+    let root = std::fs::metadata(&args.mountpoint)?;
+    if !root.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let cpus = thread::available_parallelism()?.get();
+    let threads = args.threads.map_or(cpus, usize::from);
+    let level = args.level.unwrap_or(-args.fast.unwrap_or(1));
+    let priority = Priority {
+        nice: args.nice,
+        io: args.ionice,
+    };
+    let pool = Pool::new(threads, level, priority)?;
+    let store = Store::new(args.block_size, args.size, pool);
+
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName("zstdmemfs".into()),
+        MountOption::Subtype("zstdmemfs".into()),
+        MountOption::DefaultPermissions,
+        MountOption::NoDev,
+        MountOption::NoSuid,
+        MountOption::NoAtime,
+    ];
+    if args.allow_other {
+        config.acl = SessionACL::All;
+    }
+    // One that waits for a lock leaves another to answer
+    config.n_threads = Some(cpus.max(2));
+
+    let signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+    let mut session = Session::new(
+        ZstdMemFs::new(store, level, &root),
+        &args.mountpoint,
+        &config,
+    )?;
+    let unmounter = session.unmount_callable();
+    let mountpoint = args.mountpoint.clone();
+    thread::spawn(move || unmount_on_signal(signals, unmounter, &mountpoint));
+    notify_ready()?;
+    session.run()
+}
+
+fn unmount_on_signal(mut signals: Signals, mut unmounter: SessionUnmounter, mountpoint: &Path) {
+    for _ in signals.forever() {
+        if let Err(err) = unmounter.unmount() {
+            eprintln!("zstdmemfs: {}: cannot unmount: {err}", mountpoint.display());
+            continue;
+        }
+        // That ends the session, and with it the process, unless files are still open. They
+        // are not waited for: nobody can open more, and a service should stop when told to
+        thread::sleep(Duration::from_secs(2));
+        eprintln!(
+            "zstdmemfs: {}: exiting with files open",
+            mountpoint.display()
+        );
+        std::process::exit(0);
+    }
+}
+
+/// Tell systemd that the file system is mounted, if that is what started this: see
+/// `sd_notify(3)`. Until then, what is written goes to the directory below.
+fn notify_ready() -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let address = match path.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(&path)?,
+    };
+    UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}
+
+fn parse_size(text: &str) -> Result<u64, String> {
+    let digits = text.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let shift = match text[digits.len()..].to_ascii_uppercase().as_str() {
+        "" => 0,
+        "K" | "KB" | "KIB" => 10,
+        "M" | "MB" | "MIB" => 20,
+        "G" | "GB" | "GIB" => 30,
+        "T" | "TB" | "TIB" => 40,
+        unit => return Err(format!("{unit:?} is no unit of size")),
+    };
+    let number: u64 = digits.parse().map_err(|_| "not a number".to_string())?;
+    number
+        .checked_mul(1 << shift)
+        .ok_or_else(|| "too large".to_string())
+}
+
+fn parse_limit(text: &str) -> Result<u64, String> {
+    let limit = match text.strip_suffix('%') {
+        Some(percent) => {
+            let percent: u64 = percent.parse().map_err(|_| "not a number".to_string())?;
+            // SAFETY: takes no pointers
+            let memory = unsafe {
+                libc::sysconf(libc::_SC_PHYS_PAGES) as u64
+                    * libc::sysconf(libc::_SC_PAGESIZE) as u64
+            };
+            (memory / 100).checked_mul(percent).ok_or("too large")?
+        }
+        None => parse_size(text)?,
+    };
+    // Sizes are shown as signed numbers
+    if limit == 0 || i64::try_from(limit).is_err() {
+        return Err("too small or too large".to_string());
+    }
+    Ok(limit)
+}
+
+fn parse_block_size(text: &str) -> Result<usize, String> {
+    let size = parse_size(text)?;
+    if !size.is_power_of_two() || !(4096..=file::MAX_BLOCK_SIZE as u64).contains(&size) {
+        return Err("not a power of two from 4K to 4M".to_string());
+    }
+    Ok(size as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        use clap::CommandFactory;
+        Command::command().debug_assert();
+    }
+
+    #[test]
+    fn sizes_parse() {
+        assert_eq!(parse_limit("1000"), Ok(1000));
+        assert_eq!(parse_limit("4G"), Ok(4 << 30));
+        assert_eq!(parse_limit("16MiB"), Ok(16 << 20));
+        assert!(parse_limit("50%").unwrap() > 1 << 20);
+        assert_eq!(parse_block_size("64k"), Ok(64 << 10));
+        for wrong in ["", "G", "0", "1.5G", "-1", "99999999T", "10X", "0%"] {
+            assert!(parse_limit(wrong).is_err(), "{wrong:?} parses");
+        }
+        for wrong in ["100K", "2K", "8M"] {
+            assert!(parse_block_size(wrong).is_err(), "{wrong:?} parses");
+        }
+    }
+}
