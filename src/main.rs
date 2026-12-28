@@ -1,7 +1,9 @@
 //! An in-memory file system that keeps its contents zstd-compressed.
 
+mod codec;
 mod file;
 mod fs;
+mod housekeeper;
 mod pool;
 mod priority;
 mod stats;
@@ -19,7 +21,9 @@ use fuser::{Config, MountOption, Session, SessionACL, SessionUnmounter};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+use crate::codec::Compressor;
 use crate::fs::ZstdMemFs;
+use crate::housekeeper::Policy;
 use crate::pool::Pool;
 use crate::priority::{IoPriority, Priority};
 use crate::stats::Stats;
@@ -49,6 +53,16 @@ struct Mount {
     /// G or T for a larger unit, or a percentage of all memory
     #[arg(long, value_name = "SIZE", default_value = "50%", value_parser = parse_limit)]
     size: u64,
+
+    /// Remove files that have been neither open nor touched for this long: a number of seconds,
+    /// or with m, h or d of a larger unit [default: never]
+    #[arg(long, value_name = "TIME", value_parser = parse_ttl)]
+    ttl: Option<Duration>,
+
+    /// Once contents take more memory than this, remove the files not used for longest until
+    /// they no longer do. Files that are open stay, as does the one closed last [default: never]
+    #[arg(long, value_name = "SIZE", value_parser = parse_limit)]
+    retention: Option<u64>,
 
     /// Compress fast, and with a higher N faster yet but less. This is the default, with an N of
     /// 1
@@ -125,6 +139,13 @@ fn mount(args: &Mount) -> io::Result<()> {
     if !root.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
+    if args
+        .retention
+        .is_some_and(|retention| retention > args.size)
+    {
+        return Err(io::Error::other("--retention is larger than --size"));
+    }
+    store::tune_allocator();
     let cpus = thread::available_parallelism()?.get();
     let threads = args.threads.map_or(cpus, usize::from);
     let level = args.level.unwrap_or(-args.fast.unwrap_or(1));
@@ -132,8 +153,10 @@ fn mount(args: &Mount) -> io::Result<()> {
         nice: args.nice,
         io: args.ionice,
     };
-    let pool = Pool::new(threads, level, priority)?;
-    let store = Store::new(args.block_size, args.size, pool);
+    let compressors = Pool::new("compress", threads, priority, move || {
+        Compressor::new(level)
+    })?;
+    let store = Store::new(args.block_size, args.size, compressors)?;
 
     let mut config = Config::default();
     config.mount_options = vec![
@@ -151,11 +174,17 @@ fn mount(args: &Mount) -> io::Result<()> {
     config.n_threads = Some(cpus.max(2));
 
     let signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
-    let mut session = Session::new(
-        ZstdMemFs::new(store, level, &root),
-        &args.mountpoint,
-        &config,
-    )?;
+    let policy = Policy {
+        ttl: args.ttl,
+        retention: args.retention,
+    };
+    let fs = ZstdMemFs::new(store, level, policy, &root);
+    let housekeeper = fs.housekeeper();
+    let mut session = Session::new(fs, &args.mountpoint, &config)?;
+    let notifier = session.notifier();
+    thread::Builder::new()
+        .name("housekeeper".into())
+        .spawn(move || housekeeper.run(&notifier))?;
     let unmounter = session.unmount_callable();
     let mountpoint = args.mountpoint.clone();
     thread::spawn(move || unmount_on_signal(signals, unmounter, &mountpoint));
@@ -234,9 +263,25 @@ fn parse_limit(text: &str) -> Result<u64, String> {
     Ok(limit)
 }
 
+fn parse_ttl(text: &str) -> Result<Duration, String> {
+    let digits = text.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let unit = match &text[digits.len()..] {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        unit => return Err(format!("{unit:?} is no unit of time")),
+    };
+    let number: u32 = digits.parse().map_err(|_| "not a number".to_string())?;
+    if number == 0 {
+        return Err("too short".to_string());
+    }
+    Ok(Duration::from_secs(u64::from(number) * unit))
+}
+
 fn parse_block_size(text: &str) -> Result<usize, String> {
     let size = parse_size(text)?;
-    if !size.is_power_of_two() || !(4096..=file::MAX_BLOCK_SIZE as u64).contains(&size) {
+    if !size.is_power_of_two() || !(4096..=store::MAX_BLOCK_SIZE as u64).contains(&size) {
         return Err("not a power of two from 4K to 4M".to_string());
     }
     Ok(size as usize)
@@ -264,6 +309,17 @@ mod tests {
         }
         for wrong in ["100K", "2K", "8M"] {
             assert!(parse_block_size(wrong).is_err(), "{wrong:?} parses");
+        }
+    }
+
+    #[test]
+    fn times_parse() {
+        let seconds = |text| parse_ttl(text).map(|ttl| ttl.as_secs());
+        assert_eq!(seconds("90"), Ok(90));
+        assert_eq!(seconds("30m"), Ok(1800));
+        assert_eq!(seconds("7d"), Ok(604_800));
+        for wrong in ["", "0", "0h", "h", "2w", "-1", "1.5h"] {
+            assert!(parse_ttl(wrong).is_err(), "{wrong:?} parses");
         }
     }
 }

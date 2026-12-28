@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::mem;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use fuser::{Errno, FileAttr, FileType, INodeNo, RenameFlags};
 
@@ -18,6 +20,7 @@ const S_ISGID: u16 = 0o2000;
 pub struct Tree {
     nodes: HashMap<u64, Node>,
     last: u64,
+    epoch: Instant,
 }
 
 pub struct Node {
@@ -25,7 +28,6 @@ pub struct Node {
     pub perm: u16,
     pub uid: u32,
     pub gid: u32,
-    pub rdev: u32,
     nlink: u32,
     pub atime: SystemTime,
     pub mtime: SystemTime,
@@ -34,6 +36,10 @@ pub struct Node {
     /// How many times the kernel has been told of the node and has not yet forgotten it. Until
     /// it has, the node stays, with or without a name: it may be open
     lookups: AtomicU64,
+    opens: AtomicU64,
+    /// When it was last opened, closed or had its attributes set, in nanoseconds since the
+    /// epoch of the tree. What is open is in use
+    used_at: AtomicU64,
     _charge: Charge,
 }
 
@@ -41,8 +47,25 @@ pub enum Body {
     File(Arc<File>),
     Directory(Directory),
     Symlink(OsString),
-    /// A pipe, socket or device, which the kernel handles itself
-    Special(FileType),
+    /// A pipe, socket or device with its number, which the kernel handles itself
+    Special(FileType, u32),
+    /// A file that was removed for not being used, which the kernel does not know yet
+    Gone,
+}
+
+/// A file that nobody has open.
+pub struct Idle {
+    pub ino: u64,
+    pub used_at: Duration,
+    pub allocated: u64,
+}
+
+/// A name of a file that was removed for not being used.
+pub struct Removed {
+    pub parent: u64,
+    pub ino: u64,
+    pub name: Arc<OsStr>,
+    pub path: PathBuf,
 }
 
 #[derive(Default)]
@@ -85,7 +108,7 @@ impl Directory {
 }
 
 impl Node {
-    pub fn new(body: Body, perm: u16, uid: u32, gid: u32, rdev: u32, charge: Charge) -> Node {
+    pub fn new(body: Body, perm: u16, uid: u32, gid: u32, charge: Charge) -> Node {
         let now = SystemTime::now();
         Node {
             nlink: if matches!(body, Body::Directory(_)) {
@@ -97,22 +120,29 @@ impl Node {
             perm,
             uid,
             gid,
-            rdev,
             atime: now,
             mtime: now,
             ctime: now,
             crtime: now,
             lookups: AtomicU64::new(0),
+            opens: AtomicU64::new(0),
+            used_at: AtomicU64::new(0),
             _charge: charge,
         }
     }
 
+    /// Have the node start out open, as one that `open(2)` creates does.
+    pub fn opened(mut self) -> Node {
+        *self.opens.get_mut() += 1;
+        self
+    }
+
     fn kind(&self) -> FileType {
         match &self.body {
-            Body::File(_) => FileType::RegularFile,
+            Body::File(_) | Body::Gone => FileType::RegularFile,
             Body::Directory(_) => FileType::Directory,
             Body::Symlink(_) => FileType::Symlink,
-            Body::Special(kind) => *kind,
+            Body::Special(kind, _) => *kind,
         }
     }
 
@@ -124,7 +154,7 @@ impl Node {
         let (size, allocated) = match &self.body {
             Body::File(file) => (file.size(), file.allocated()),
             Body::Symlink(target) => (target.len() as u64, 0),
-            Body::Directory(_) | Body::Special(_) => (0, 0),
+            Body::Directory(_) | Body::Special(..) | Body::Gone => (0, 0),
         };
         FileAttr {
             ino: INodeNo(ino),
@@ -140,7 +170,10 @@ impl Node {
             nlink: self.nlink,
             uid: self.uid,
             gid: self.gid,
-            rdev: self.rdev,
+            rdev: match self.body {
+                Body::Special(_, rdev) => rdev,
+                _ => 0,
+            },
             blksize: 4096,
             flags: 0,
         }
@@ -152,6 +185,7 @@ impl Tree {
         let mut tree = Tree {
             nodes: HashMap::from([(ROOT, root)]),
             last: ROOT,
+            epoch: Instant::now(),
         };
         if let Ok(root) = tree.directory_mut(ROOT) {
             root.parent = ROOT;
@@ -164,10 +198,17 @@ impl Tree {
     }
 
     pub fn get(&self, ino: u64) -> Result<&Node, Errno> {
-        self.nodes.get(&ino).ok_or(Errno::ENOENT)
+        match self.nodes.get(&ino).ok_or(Errno::ENOENT)? {
+            // Has the kernel look the name up again
+            Node {
+                body: Body::Gone, ..
+            } => Err(Errno::ESTALE),
+            node => Ok(node),
+        }
     }
 
     pub fn get_mut(&mut self, ino: u64) -> Result<&mut Node, Errno> {
+        self.get(ino)?;
         self.nodes.get_mut(&ino).ok_or(Errno::ENOENT)
     }
 
@@ -237,6 +278,7 @@ impl Tree {
             new.parent = parent;
             directory.nlink += 1;
         }
+        *node.used_at.get_mut() = self.now().as_nanos() as u64;
         self.last = ino;
         self.nodes.insert(ino, node);
         self.directory_mut(parent)?.insert(name, ino);
@@ -354,6 +396,104 @@ impl Tree {
         node.mtime = SystemTime::now();
         node.ctime = node.mtime;
         Ok(())
+    }
+
+    /// The time that `used_at` has.
+    pub fn now(&self) -> Duration {
+        self.epoch.elapsed()
+    }
+
+    pub fn used(&self, ino: u64) -> Result<&Node, Errno> {
+        let node = self.get(ino)?;
+        node.used_at.store(self.now().as_nanos() as u64, Relaxed);
+        Ok(node)
+    }
+
+    pub fn open(&self, ino: u64) -> Result<(), Errno> {
+        self.used(ino)?.opens.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    pub fn close(&self, ino: u64) -> Result<&Node, Errno> {
+        let node = self.used(ino)?;
+        node.opens.fetch_sub(1, Relaxed);
+        Ok(node)
+    }
+
+    /// The files that nobody has open, those first that have not been used for longest.
+    pub fn idle(&self) -> Vec<Idle> {
+        let mut idle = Vec::new();
+        for (&ino, node) in &self.nodes {
+            if let Body::File(file) = &node.body
+                && node.opens.load(Relaxed) == 0
+                && node.nlink > 0
+            {
+                idle.push(Idle {
+                    ino,
+                    used_at: Duration::from_nanos(node.used_at.load(Relaxed)),
+                    allocated: file.allocated(),
+                });
+            }
+        }
+        idle.sort_unstable_by_key(|file| file.used_at);
+        idle
+    }
+
+    /// Remove files by all of their names, unless they have been used since they were listed.
+    /// Returns the names, and what the files held, to be dropped once the tree is unlocked.
+    pub fn remove_idle(&mut self, files: &[Idle]) -> (Vec<Removed>, Vec<Body>) {
+        let is_idle = |file: &&Idle| {
+            self.get(file.ino).is_ok_and(|node| {
+                node.opens.load(Relaxed) == 0
+                    && node.used_at.load(Relaxed) == file.used_at.as_nanos() as u64
+            })
+        };
+        let files: HashMap<u64, &Idle> = files.iter().filter(is_idle).map(|f| (f.ino, f)).collect();
+        let mut removed = Vec::new();
+        for (&parent, node) in &self.nodes {
+            let Body::Directory(directory) = &node.body else {
+                continue;
+            };
+            for (name, entry) in &directory.names {
+                if files.contains_key(&entry.ino) {
+                    removed.push(Removed {
+                        parent,
+                        ino: entry.ino,
+                        name: name.clone(),
+                        path: self.path(parent).join(&**name),
+                    });
+                }
+            }
+        }
+        for name in &removed {
+            if let Ok(directory) = self.directory_mut(name.parent) {
+                directory.remove(&name.name);
+                let _ = self.changed(name.parent);
+            }
+        }
+        let mut contents = Vec::new();
+        for &ino in files.keys() {
+            if let Ok(node) = self.get_mut(ino) {
+                node.nlink = 0;
+                contents.push(mem::replace(&mut node.body, Body::Gone));
+            }
+            self.remove_if_gone(ino);
+        }
+        (removed, contents)
+    }
+
+    /// The path of a directory from the root.
+    fn path(&self, mut ino: u64) -> PathBuf {
+        let mut names = Vec::new();
+        while ino != ROOT
+            && let Ok(directory) = self.directory(ino)
+            && let Ok(parent) = self.directory(directory.parent)
+            && let Some((name, _)) = parent.names.iter().find(|(_, entry)| entry.ino == ino)
+        {
+            names.push(&**name);
+            ino = directory.parent;
+        }
+        names.into_iter().rev().collect()
     }
 
     /// Call `add` with the entries of a directory that come after the cookie `after`, until it

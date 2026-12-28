@@ -16,6 +16,7 @@ use fuser::{
 use parking_lot::RwLock;
 
 use crate::file::{File, Usage};
+use crate::housekeeper::{Housekeeper, Policy};
 use crate::stats::{self, Stats};
 use crate::store::Store;
 use crate::tree::{Body, Directory, Node, Tree};
@@ -32,28 +33,40 @@ const NODE_SIZE: usize = 512;
 pub struct ZstdMemFs(Arc<Shared>);
 
 struct Shared {
-    tree: RwLock<Tree>,
+    tree: Arc<RwLock<Tree>>,
     store: Arc<Store>,
+    housekeeper: Arc<Housekeeper>,
     level: i32,
 }
 
 impl ZstdMemFs {
     /// `root` has the attributes that the root directory is to start with.
-    pub fn new(store: Arc<Store>, level: i32, root: &std::fs::Metadata) -> ZstdMemFs {
+    pub fn new(
+        store: Arc<Store>,
+        level: i32,
+        policy: Policy,
+        root: &std::fs::Metadata,
+    ) -> ZstdMemFs {
         use std::os::unix::fs::MetadataExt;
         let root = Node::new(
             Body::Directory(Directory::default()),
             (root.mode() & 0o7777) as u16,
             root.uid(),
             root.gid(),
-            0,
             store.charge(NODE_SIZE),
         );
+        let tree = Arc::new(RwLock::new(Tree::new(root)));
         ZstdMemFs(Arc::new(Shared {
-            tree: RwLock::new(Tree::new(root)),
+            housekeeper: Arc::new(Housekeeper::new(tree.clone(), store.clone(), policy)),
+            tree,
             store,
             level,
         }))
+    }
+
+    /// Someone has to have it run.
+    pub fn housekeeper(&self) -> Arc<Housekeeper> {
+        self.0.housekeeper.clone()
     }
 }
 
@@ -73,13 +86,14 @@ impl Shared {
         body: Body,
         perm: u16,
         owner: Owner,
-        rdev: u32,
+        open: bool,
     ) -> Result<FileAttr, Errno> {
-        if !self.store.has_room(NODE_SIZE) {
+        if !self.housekeeper.make_room(NODE_SIZE) {
             return Err(Errno::ENOSPC);
         }
         let charge = self.store.charge(NODE_SIZE);
-        let node = Node::new(body, perm, owner.uid, owner.gid, rdev, charge);
+        let node = Node::new(body, perm, owner.uid, owner.gid, charge);
+        let node = if open { node.opened() } else { node };
         self.tree.write().add(parent.0, name, node)
     }
 
@@ -88,11 +102,9 @@ impl Shared {
     }
 
     fn write(&self, ino: INodeNo, offset: u64, data: &[u8]) -> Result<u32, Errno> {
-        if !self.store.has_room(data.len()) {
-            return Err(Errno::ENOSPC);
-        }
         self.file(ino)?.write(offset, data)?;
         self.tree.write().changed(ino.0)?;
+        self.housekeeper.check();
         Ok(data.len() as u32)
     }
 
@@ -100,8 +112,8 @@ impl Shared {
     fn reply_written(&self, reply: ReplyWrite, result: Result<u32, Errno>) {
         match result {
             Ok(len) => {
-                let pool = &self.store.pool;
-                pool.when_down_to(pool.backlog(), move || reply.written(len));
+                let compressors = &self.store.compressors;
+                compressors.when_down_to(self.store.backlog(), move || reply.written(len));
             }
             Err(err) => reply.error(err),
         }
@@ -110,8 +122,10 @@ impl Shared {
     fn setattr(&self, ino: INodeNo, changes: &SetAttr) -> Result<FileAttr, Errno> {
         if let Some(size) = changes.size {
             self.file(ino)?.truncate(size)?;
+            self.housekeeper.check();
         }
         let mut tree = self.tree.write();
+        tree.used(ino.0)?;
         let node = tree.get_mut(ino.0)?;
         let now = SystemTime::now();
         let time = |time| match time {
@@ -150,13 +164,17 @@ impl Shared {
             total.incompressible_blocks += usage.incompressible_blocks;
             total.uncompressed_blocks += usage.uncompressed_blocks;
         }
-        let pool = &self.store.pool;
-        let priority = pool.priority();
+        let (pool, totals) = (&self.store.compressors, &self.store.totals);
+        let (priority, policy) = (pool.priority(), self.housekeeper.policy);
         let load = |total: &AtomicU64| total.load(Relaxed) as i64;
         Ok(Stats {
             raw_bytes: total.raw_bytes as i64,
             allocated_bytes: self.store.used() as i64,
             limit_bytes: self.store.limit() as i64,
+            retention_bytes: policy.retention.unwrap_or(0) as i64,
+            ttl_seconds: policy.ttl.map_or(0, |ttl| ttl.as_secs() as i64),
+            removed_files: load(&self.housekeeper.removed_files),
+            removed_bytes: load(&self.housekeeper.removed_bytes),
             resident_bytes: stats::resident_bytes()?,
             files: files.len() as i64,
             directories,
@@ -168,12 +186,12 @@ impl Shared {
             threads: pool.threads() as i64,
             nice: priority.nice.unwrap_or_default().into(),
             ionice: priority.io.map_or(0, |io| io.to_raw().into()),
-            compress_bytes_in: load(&pool.totals().bytes_in),
-            compress_bytes_out: load(&pool.totals().bytes_out),
-            compress_cpu_ns: load(&pool.totals().cpu_ns),
-            decompressed_blocks: load(&self.store.reads.decompressed),
-            decompress_ns: load(&self.store.reads.decompress_ns),
-            cached_blocks: load(&self.store.reads.cached),
+            compress_bytes_in: load(&totals.compress_bytes_in),
+            compress_bytes_out: load(&totals.compress_bytes_out),
+            compress_cpu_ns: load(&totals.compress_cpu_ns),
+            decompressed_blocks: load(&totals.decompressed),
+            decompress_ns: load(&totals.decompress_ns),
+            cached_blocks: load(&totals.cached),
         })
     }
 }
@@ -219,7 +237,10 @@ impl Filesystem for ZstdMemFs {
 
     fn forget(&self, _: &Request, ino: INodeNo, nlookup: u64) {
         let gone = self.0.tree.write().forget(ino.0, nlookup);
-        drop(gone);
+        if gone.is_some() {
+            drop(gone);
+            self.0.housekeeper.check();
+        }
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
@@ -263,9 +284,9 @@ impl Filesystem for ZstdMemFs {
         let body = match kind {
             FileType::RegularFile => self.0.new_file(),
             FileType::Directory | FileType::Symlink => return reply.error(Errno::EINVAL),
-            _ => Body::Special(kind),
+            _ => Body::Special(kind, rdev),
         };
-        let made = self.0.make(parent, name, body, mode.bits(), owner, rdev);
+        let made = self.0.make(parent, name, body, mode.bits(), owner, false);
         reply_entry(reply, made);
     }
 
@@ -283,7 +304,7 @@ impl Filesystem for ZstdMemFs {
         let body = Body::Directory(Directory::default());
         reply_entry(
             reply,
-            self.0.make(parent, name, body, mode.bits(), owner, 0),
+            self.0.make(parent, name, body, mode.bits(), owner, false),
         );
     }
 
@@ -308,7 +329,7 @@ impl Filesystem for ZstdMemFs {
         reply: ReplyEntry,
     ) {
         let body = Body::Symlink(OsString::from(target));
-        reply_entry(reply, self.0.make(parent, name, body, 0o777, owner, 0));
+        reply_entry(reply, self.0.make(parent, name, body, 0o777, owner, false));
     }
 
     fn rename(
@@ -332,9 +353,12 @@ impl Filesystem for ZstdMemFs {
         reply_entry(reply, self.0.tree.write().link(ino.0, parent.0, name));
     }
 
-    fn open(&self, _: &Request, _: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
-        // Contents change only through the kernel, which can thus keep what it has cached
-        reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
+    fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
+        match self.0.tree.read().open(ino.0) {
+            // Contents change only through the kernel, which can thus keep what it has cached
+            Ok(()) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
+            Err(err) => reply.error(err),
+        }
     }
 
     fn create(
@@ -351,7 +375,7 @@ impl Filesystem for ZstdMemFs {
         reply: ReplyCreate,
     ) {
         let body = self.0.new_file();
-        match self.0.make(parent, name, body, mode.bits(), owner, 0) {
+        match self.0.make(parent, name, body, mode.bits(), owner, true) {
             Ok(attr) => reply.created_with_ttls(
                 &ATTR_TTL,
                 &ENTRY_TTL,
@@ -394,15 +418,19 @@ impl Filesystem for ZstdMemFs {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let written = self.0.write(ino, offset, data);
-        if written != Err(Errno::ENOSPC) {
-            return self.0.reply_written(reply, written);
+        if self.0.store.has_room(data.len()) {
+            return self.0.reply_written(reply, self.0.write(ino, offset, data));
         }
         // Blocks that wait to be compressed count at their full size. There may be room once
         // they no longer do
         let (shared, data) = (self.0.clone(), data.to_vec());
-        self.0.store.pool.when_down_to(0, move || {
-            shared.reply_written(reply, shared.write(ino, offset, &data));
+        self.0.store.compressors.when_down_to(0, move || {
+            let written = if shared.housekeeper.make_room(data.len()) {
+                shared.write(ino, offset, &data)
+            } else {
+                Err(Errno::ENOSPC)
+            };
+            shared.reply_written(reply, written);
         });
     }
 
@@ -416,9 +444,12 @@ impl Filesystem for ZstdMemFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        if let Ok(file) = self.0.file(ino) {
+        if let Ok(node) = self.0.tree.read().close(ino.0)
+            && let Body::File(file) = &node.body
+        {
             file.close();
         }
+        self.0.housekeeper.check();
         reply.ok();
     }
 

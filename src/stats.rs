@@ -35,6 +35,12 @@ stats! {
     limit_bytes,
     /// The memory that the whole process takes
     resident_bytes,
+    /// When files are removed for not being used, 0 being never
+    ttl_seconds,
+    retention_bytes,
+    /// What was removed for that since the mount
+    removed_files,
+    removed_bytes,
     files,
     directories,
     block_size,
@@ -122,6 +128,21 @@ impl fmt::Display for Stats {
             "contents",
             format!("{} files, {} directories", self.files, self.directories),
         )?;
+        let policy = match (self.ttl_seconds, self.retention_bytes) {
+            (0, 0) => "all files".into(),
+            (ttl, 0) => format!("files used in the last {}", duration(ttl)),
+            (0, retention) => format!("files used last, up to {}", bytes(retention)),
+            (ttl, retention) => format!(
+                "files used in the last {}, up to {}",
+                duration(ttl),
+                bytes(retention)
+            ),
+        };
+        let removed = match self.removed_files {
+            0 => String::new(),
+            files => format!("; removed {files} files of {}", bytes(self.removed_bytes)),
+        };
+        line("kept", policy + &removed)?;
         line(
             "blocks",
             format!(
@@ -182,6 +203,15 @@ pub fn bytes(bytes: i64) -> String {
         value /= 1024.0;
     }
     format!("{value:.1} TiB")
+}
+
+fn duration(seconds: i64) -> String {
+    for (unit, length) in [("d", 86400), ("h", 3600), ("m", 60)] {
+        if seconds % length == 0 {
+            return format!("{}{unit}", seconds / length);
+        }
+    }
+    format!("{seconds}s")
 }
 
 /// The resident memory of this process.

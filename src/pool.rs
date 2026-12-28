@@ -1,12 +1,8 @@
-//! The compression backend: a pool of threads, with a priority of their own.
-//!
-//! All compression happens here and nowhere else, so that `--nice` and `--ionice` cover all of
-//! it and leave the threads that answer the kernel alone.
+//! Threads that work through a queue.
 
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::thread;
 
@@ -14,51 +10,51 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::priority::Priority;
 
-type Job = Box<dyn FnOnce(&mut Compressor) + Send>;
-type Callback = Box<dyn FnOnce() + Send>;
-
-pub struct Pool {
-    shared: Arc<Shared>,
+/// A pool in which each thread has a `T` of its own, for jobs to work with.
+pub struct Pool<T> {
+    shared: Arc<Shared<T>>,
     threads: usize,
     priority: Priority,
 }
 
-struct Shared {
-    queue: Mutex<Queue>,
+struct Shared<T> {
+    queue: Mutex<Queue<T>>,
     work: Condvar,
-    totals: Totals,
 }
 
-#[derive(Default)]
-struct Queue {
-    jobs: VecDeque<Job>,
+struct Queue<T> {
+    jobs: VecDeque<Job<T>>,
     running: usize,
     /// What to call once no more than this many jobs are left
     waiting: Vec<(usize, Callback)>,
     closed: bool,
 }
 
-impl Queue {
+type Job<T> = Box<dyn FnOnce(&mut T) + Send>;
+type Callback = Box<dyn FnOnce() + Send>;
+
+impl<T> Queue<T> {
     fn pending(&self) -> usize {
         self.jobs.len() + self.running
     }
 }
 
-/// What the pool has done since it started.
-#[derive(Default)]
-pub struct Totals {
-    pub bytes_in: AtomicU64,
-    pub bytes_out: AtomicU64,
-    pub cpu_ns: AtomicU64,
-}
-
-impl Pool {
-    /// Start the threads. Fails if they cannot have the priority asked for.
-    pub fn new(threads: usize, level: i32, priority: Priority) -> io::Result<Pool> {
+impl<T: 'static> Pool<T> {
+    /// Start the threads. Fails if one cannot have its `T`, or the priority asked for.
+    pub fn new(
+        name: &str,
+        threads: usize,
+        priority: Priority,
+        tool: impl Fn() -> io::Result<T> + Send + Clone + 'static,
+    ) -> io::Result<Pool<T>> {
         let shared = Arc::new(Shared {
-            queue: Mutex::default(),
+            queue: Mutex::new(Queue {
+                jobs: VecDeque::new(),
+                running: 0,
+                waiting: Vec::new(),
+                closed: false,
+            }),
             work: Condvar::new(),
-            totals: Totals::default(),
         });
         // Dropping the pool, as an early return does, stops the threads that did start
         let mut pool = Pool {
@@ -68,17 +64,17 @@ impl Pool {
         };
         let (started, results) = mpsc::channel();
         for i in 0..threads {
-            let (shared, started) = (pool.shared.clone(), started.clone());
+            let (shared, tool, started) = (pool.shared.clone(), tool.clone(), started.clone());
             thread::Builder::new()
-                .name(format!("compress-{i}"))
+                .name(format!("{name}-{i}"))
                 .spawn(move || {
                     let ready = priority
                         .apply()
-                        .and_then(|()| Ok((Compressor::new(level)?, Priority::current()?)));
+                        .and_then(|()| Ok((tool()?, Priority::current()?)));
                     match ready {
-                        Ok((compressor, priority)) => {
+                        Ok((tool, priority)) => {
                             let _ = started.send(Ok(priority));
-                            shared.run(compressor);
+                            shared.run(tool);
                         }
                         Err(err) => drop(started.send(Err(err))),
                     }
@@ -90,7 +86,7 @@ impl Pool {
         Ok(pool)
     }
 
-    pub fn submit(&self, job: impl FnOnce(&mut Compressor) + Send + 'static) {
+    pub fn submit(&self, job: impl FnOnce(&mut T) + Send + 'static) {
         self.shared.queue.lock().jobs.push_back(Box::new(job));
         self.shared.work.notify_one();
     }
@@ -108,12 +104,6 @@ impl Pool {
         }
     }
 
-    /// How many jobs may be pending before writers are to wait: enough for every thread to
-    /// find the next one ready, few enough that they take little memory.
-    pub fn backlog(&self) -> usize {
-        self.threads * 8
-    }
-
     pub fn threads(&self) -> usize {
         self.threads
     }
@@ -122,13 +112,9 @@ impl Pool {
     pub fn priority(&self) -> Priority {
         self.priority
     }
-
-    pub fn totals(&self) -> &Totals {
-        &self.shared.totals
-    }
 }
 
-impl Drop for Pool {
+impl<T> Drop for Pool<T> {
     /// Has the threads stop once the queue is empty. They are not waited for: a job can hold
     /// the last reference to what owns the pool, which is then dropped on one of them.
     fn drop(&mut self) {
@@ -137,15 +123,14 @@ impl Drop for Pool {
     }
 }
 
-impl Shared {
-    fn run(&self, mut compressor: Compressor) {
+impl<T> Shared<T> {
+    fn run(&self, mut tool: T) {
         let mut queue = self.queue.lock();
         loop {
             if let Some(job) = queue.jobs.pop_front() {
                 queue.running += 1;
                 drop(queue);
-                job(&mut compressor);
-                compressor.report(&self.totals);
+                job(&mut tool);
                 queue = self.queue.lock();
                 queue.running -= 1;
                 let left = queue.pending();
@@ -167,66 +152,14 @@ impl Shared {
     }
 }
 
-/// A thread's compression context, and the buffer it compresses into.
-pub struct Compressor {
-    context: zstd::bulk::Compressor<'static>,
-    output: Vec<u8>,
-    done: (u64, u64),
-    cpu_ns: u64,
-}
-
-impl Compressor {
-    pub fn new(level: i32) -> io::Result<Compressor> {
-        Ok(Compressor {
-            context: zstd::bulk::Compressor::new(level)?,
-            output: Vec::new(),
-            done: (0, 0),
-            cpu_ns: thread_cpu_ns(),
-        })
-    }
-
-    /// Compress a block. `None` if that saves too little to be worth decompressing it later.
-    pub fn compress(&mut self, raw: &[u8]) -> io::Result<Option<&[u8]>> {
-        self.output.clear();
-        self.output
-            .reserve(zstd::zstd_safe::compress_bound(raw.len()));
-        let len = self.context.compress_to_buffer(raw, &mut self.output)?;
-        let worth_it = len < raw.len() - raw.len() / 16;
-        self.done.0 += raw.len() as u64;
-        self.done.1 += if worth_it { len } else { raw.len() } as u64;
-        Ok(worth_it.then_some(&self.output))
-    }
-
-    fn report(&mut self, totals: &Totals) {
-        let now = thread_cpu_ns();
-        totals.cpu_ns.fetch_add(now - self.cpu_ns, Relaxed);
-        self.cpu_ns = now;
-        let (bytes_in, bytes_out) = std::mem::take(&mut self.done);
-        totals.bytes_in.fetch_add(bytes_in, Relaxed);
-        totals.bytes_out.fetch_add(bytes_out, Relaxed);
-    }
-}
-
-/// CPU time of this thread. Unlike the time that passes, it says how fast compression is even
-/// where a low priority leaves the thread waiting.
-fn thread_cpu_ns() -> u64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `time` is valid for the call to write to
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     #[test]
     fn waits_for_the_queue_to_drain() {
-        let pool = Pool::new(4, -1, Priority::default()).unwrap();
+        let pool = Pool::new("test", 4, Priority::default(), || Ok(())).unwrap();
         let done = Arc::new(AtomicUsize::new(0));
         for _ in 0..100 {
             let done = done.clone();
@@ -251,7 +184,7 @@ mod tests {
             nice: Some(7),
             io: Some("best-effort:6".parse().unwrap()),
         };
-        let pool = Pool::new(2, -1, asked).unwrap();
+        let pool = Pool::new("test", 2, asked, || Ok(())).unwrap();
         assert_eq!(pool.priority(), asked);
         // This thread is left as it was
         assert_ne!(Priority::current().unwrap(), asked);

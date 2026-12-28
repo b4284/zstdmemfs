@@ -11,12 +11,13 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
-use crate::pool::Compressor;
-use crate::store::{Frame, Raw, Store};
+use crate::codec::Compressor;
+use crate::store::{Frame, MAX_BLOCK_SIZE, Raw, Store};
 
-pub const MAX_BLOCK_SIZE: usize = 4 << 20;
+/// How many bytes to decompress ahead of a reader that goes through a file in order
+const READ_AHEAD: usize = 1 << 20;
 
 pub struct File {
     store: Arc<Store>,
@@ -24,6 +25,7 @@ pub struct File {
     size: AtomicU64,
     allocated: AtomicU64,
     blocks: RwLock<Blocks>,
+    reader: Mutex<Reader>,
 }
 
 #[derive(Default)]
@@ -73,6 +75,7 @@ impl File {
             size: AtomicU64::new(0),
             allocated: AtomicU64::new(0),
             blocks: RwLock::default(),
+            reader: Mutex::default(),
         }
     }
 
@@ -92,6 +95,9 @@ impl File {
         let found: Vec<(Option<Block>, Range<usize>)> = {
             let blocks = self.blocks.read();
             let end = offset.saturating_add(len as u64).min(self.size());
+            if offset < end {
+                self.read_ahead(&blocks, offset / block_size..end.div_ceil(block_size));
+            }
             let mut found = Vec::new();
             let mut at = offset;
             while at < end {
@@ -123,6 +129,35 @@ impl File {
             }
         }
         Ok(Pieces(pieces))
+    }
+
+    /// Have the blocks decompressed that are likely to be read next, if `range` is being read
+    /// after those before or behind it.
+    fn read_ahead(&self, blocks: &Blocks, range: Range<u64>) {
+        let count = (READ_AHEAD / self.store.block_size()).clamp(1, 32);
+        let ahead = |frame: &Block| {
+            if let Block::Frame(frame) = frame
+                && frame.stored().is_none()
+            {
+                self.store.decompress_ahead(frame.clone());
+            }
+        };
+        match self.reader.lock().next(&range) {
+            1.. => {
+                let next = blocks.blocks.range(range.end..range.end + count as u64);
+                next.for_each(|(_, block)| ahead(block));
+            }
+            // Requests can come out of order. Once is no reason to turn around
+            ..-1 => {
+                let next = range.start.saturating_sub(count as u64)..range.start;
+                blocks
+                    .blocks
+                    .range(next)
+                    .rev()
+                    .for_each(|(_, block)| ahead(block));
+            }
+            _ => {}
+        }
     }
 
     pub fn write(self: &Arc<Self>, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -259,7 +294,7 @@ impl File {
             return;
         };
         let (file, raw) = (Arc::downgrade(self), raw.clone());
-        self.store.pool.submit(move |compressor| {
+        self.store.compressors.submit(move |compressor| {
             if let Some(file) = file.upgrade() {
                 file.compress(index, &raw, compressor);
             }
@@ -271,11 +306,10 @@ impl File {
         if !is_current(&self.blocks.read()) {
             return;
         }
-        let zstd = compressor.compress(raw.as_slice()).unwrap_or_else(|err| {
-            eprintln!("zstdmemfs: keeping a block uncompressed: {err}");
-            None
-        });
-        let frame = self.store.frame(raw.as_slice(), zstd);
+        let frame = match self.store.compress(raw.as_slice(), compressor) {
+            Ok(frame) => frame,
+            Err(err) => return eprintln!("zstdmemfs: keeping a block uncompressed: {err}"),
+        };
         let mut blocks = self.blocks.write();
         if is_current(&blocks) {
             self.reallocated(raw.size() as u64, frame.size() as u64);
@@ -286,6 +320,35 @@ impl File {
     fn reallocated(&self, before: u64, after: u64) {
         self.allocated.fetch_add(after, Relaxed);
         self.allocated.fetch_sub(before, Relaxed);
+    }
+}
+
+/// Where a file is being read, to tell whether that is in order.
+#[derive(Default)]
+struct Reader {
+    /// The blocks that the last read touched
+    last: Option<Range<u64>>,
+    /// How many reads in a row went on to blocks further on, or if negative, further back
+    streak: i32,
+}
+
+impl Reader {
+    /// Returns the streak with a read of `range`.
+    fn next(&mut self, range: &Range<u64>) -> i32 {
+        let Some(last) = self.last.replace(range.clone()) else {
+            return 0;
+        };
+        self.streak = if last.contains(&range.start) && last.contains(&(range.end - 1)) {
+            // Another part of the same
+            self.streak
+        } else if (last.start..=last.end + 1).contains(&range.start) {
+            self.streak.max(0) + 1
+        } else if (last.start..=last.end).contains(&range.end) {
+            self.streak.min(0) - 1
+        } else {
+            0
+        };
+        self.streak
     }
 }
 
@@ -331,8 +394,8 @@ mod tests {
     const BLOCK: usize = 4096;
 
     fn store() -> Arc<Store> {
-        let pool = Pool::new(3, -1, Priority::default()).unwrap();
-        Store::new(BLOCK, 1 << 30, pool)
+        let compressors = Pool::new("test", 3, Priority::default(), || Compressor::new(-1));
+        Store::new(BLOCK, 1 << 30, compressors.unwrap()).unwrap()
     }
 
     fn read(file: &File, offset: u64, len: usize) -> Vec<u8> {
@@ -343,7 +406,9 @@ mod tests {
 
     fn settle(store: &Store) {
         let (send, receive) = mpsc::channel();
-        store.pool.when_down_to(0, move || send.send(()).unwrap());
+        store
+            .compressors
+            .when_down_to(0, move || send.send(()).unwrap());
         receive.recv().unwrap();
     }
 
@@ -450,7 +515,7 @@ mod tests {
         file.write(0, &b"a line of a log\n".repeat(256 * 100))
             .unwrap();
         settle(&store);
-        let decompressed = || store.reads.decompressed.load(Relaxed);
+        let decompressed = || store.totals.decompressed.load(Relaxed);
         assert_eq!(
             read(&file, 70 * BLOCK as u64 + 16, 16),
             b"a line of a log\n"
@@ -459,6 +524,39 @@ mod tests {
         // The rest of the block is at hand
         read(&file, 70 * BLOCK as u64 + 2000, 2000);
         assert_eq!(decompressed(), 1);
+    }
+
+    #[test]
+    fn reading_in_order_decompresses_ahead() {
+        let store = store();
+        let file = Arc::new(File::new(store.clone()));
+        file.write(0, &b"a line of a log\n".repeat(256 * 400))
+            .unwrap();
+        settle(&store);
+        let (send, receive) = mpsc::channel();
+        let decompressed = move || {
+            let send = send.clone();
+            store
+                .decompressors
+                .when_down_to(0, move || send.send(()).unwrap());
+            receive.recv().unwrap();
+            store.totals.decompressed.load(Relaxed)
+        };
+        let block = |index: u64| file.read(index * BLOCK as u64, BLOCK).map(drop).unwrap();
+        block(100);
+        assert_eq!(decompressed(), 1);
+        block(101);
+        assert_eq!(decompressed(), 2 + 32);
+        // None of these waits for more than what it reads
+        (102..110).for_each(block);
+        assert_eq!(decompressed(), 10 + 32);
+
+        // The same backwards, but not for a single step
+        block(300);
+        block(299);
+        assert_eq!(decompressed(), 10 + 32 + 2);
+        block(298);
+        assert_eq!(decompressed(), 10 + 32 + 3 + 32);
     }
 
     #[test]
