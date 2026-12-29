@@ -19,7 +19,7 @@ process RSS   678.7 MiB
 contents      1 files, 1 directories
 kept          all files
 blocks        12406 of 128 KiB: 12406 compressed, 0 incompressible, 0 not compressed yet
-compression   --fast=1, 4 threads, nice 0, ionice none
+compression   --fast=1, 4 threads, nice 5, ionice none
 compressed    1.5 GiB into 642.8 MiB, at 313.2 MiB/s per thread
 decompressed  111532 blocks, 157 µs each; 669859 more were at hand
 $ umount /tmp/logs
@@ -53,7 +53,7 @@ sudo systemctl enable --now "zstdmemfs@$(systemd-escape --path /srv/logs).servic
 | `-l`, `--level N` | | Use a regular level instead, 1 to 22 |
 | `--block-size SIZE` | `128K` | How much to compress at a time, a power of two from 4K to 4M. Smaller blocks are faster to seek to, larger ones usually compress better |
 | `-T`, `--threads N` | number of CPUs | Number of compression threads |
-| `--nice N` | inherited | Nice value of the compression threads, -20 to 19 |
+| `--nice N` | 5 more than the rest of the process | Nice value of the compression threads, -20 to 19. They should not keep the thread that serves requests waiting for the CPU |
 | `--ionice CLASS[:LEVEL]` | inherited | I/O priority of the compression threads: `idle`, `best-effort[:0-7]` or `realtime[:0-7]` |
 | `--size SIZE` | `50%` | The most memory the contents may take after compression, such as `4G` or `25%`. Once it is full, writes fail with ENOSPC |
 | `--ttl TIME` | never remove | Remove files that have been idle for this long, such as `90` (seconds), `30m`, `12h` or `7d`. Single files can [have their own](#a-ttl-for-a-single-file) |
@@ -140,18 +140,18 @@ The same kind of random log, with 2 million lines, 325 MB. A seek is the time to
 
 | option | ratio | write, MB/s | seek, median µs | seek, 99th percentile µs |
 |---|---|---|---|---|
-| `--fast=1` | 2.41x | 803 | 154 | 354 |
-| `--fast=3` | 2.21x | 878 | 152 | 354 |
-| `--fast=10` | 1.77x | 800 | 136 | 264 |
-| `--fast=50` | 1.22x | 1171 | 90 | 216 |
-| `--level=1` | 3.65x | 666 | 181 | 382 |
-| `--level=3` | 3.47x | 644 | 171 | 337 |
-| `--level=9` | 3.70x | 141 | 173 | 317 |
-| `--block-size=16K` | 2.32x | 656 | 38 | 68 |
-| `--block-size=32K` | 2.37x | 763 | 56 | 122 |
-| `--block-size=64K` | 2.40x | 814 | 92 | 183 |
-| `--block-size=256K` | 2.45x | 619 | 288 | 528 |
-| `--block-size=1M` | 2.43x | 610 | 897 | 1368 |
+| `--fast=1` | 2.41x | 1047 | 123 | 181 |
+| `--fast=3` | 2.21x | 1082 | 118 | 160 |
+| `--fast=10` | 1.77x | 1009 | 107 | 154 |
+| `--fast=50` | 1.22x | 1208 | 69 | 109 |
+| `--level=1` | 3.65x | 1165 | 136 | 177 |
+| `--level=3` | 3.47x | 974 | 138 | 183 |
+| `--level=9` | 3.70x | 181 | 142 | 187 |
+| `--block-size=16K` | 2.32x | 764 | 37 | 64 |
+| `--block-size=32K` | 2.37x | 847 | 49 | 80 |
+| `--block-size=64K` | 2.40x | 900 | 74 | 123 |
+| `--block-size=256K` | 2.45x | 971 | 224 | 321 |
+| `--block-size=1M` | 2.43x | 948 | 724 | 1089 |
 
 Random data is harder to compress than real logs. These are the ratios for the 16 samples of real logs from [loghub](https://github.com/logpai/loghub), 4.3 MiB in total:
 
@@ -164,6 +164,24 @@ Random data is harder to compress than real logs. These are the ratios for the 1
 | `--level=3` | 9.3x |
 | `--level=9` | 10.5x |
 
+### Many small files
+
+Copying a git repository of 136,000 files, 76,000 of them loose objects in `.git`, and then looking at it. Times are in seconds:
+
+| | tmpfs | zstdmemfs |
+|---|---|---|
+| `cp -r` | 2.0 | 10.7 |
+| first `git status` | 1.1 | 4.7 |
+| `git status` after that | 0.08 | 0.10 |
+
+Compression has little to do with it: it took 1.4 seconds of CPU time in all, spread over the threads. The time goes into asking. For every file it creates, the kernel sends about four requests to the process and waits for each answer, which any FUSE file system has to live with. The first `git status` also reads every file again, on any file system, because a copy has new inode numbers and times.
+
+For a large repository, this helps:
+
+- Run `git gc` before copying. It packs the loose objects into one file, which cut the time to copy this repository by half.
+- Copy with several `cp` at a time, for example with `xargs -P`. Four took about 40% less time than one.
+- Copy with `cp -a`, and set `git config core.checkStat minimal` in the copy. The first `git status` then does not read the files again, and took 0.9 seconds.
+
 ### Running the benchmarks
 
 ```sh
@@ -171,6 +189,8 @@ Random data is harder to compress than real logs. These are the ratios for the 1
 bench/search.sh                             # 10 million lines, about 3 minutes
 bench/search.sh 1000000 /data --level=1     # lines, directory for the raw file, mount options
 bench/options.sh                            # needs fio
+bench/compare.sh main                       # this version and another one: a 600 MB log and a
+                                            # repository. Fails if anything is 15% slower. Needs fio
 ```
 
 ## Limitations
@@ -178,6 +198,7 @@ bench/options.sh                            # needs fio
 - The kernel keeps what has been read in its page cache, uncompressed, so buff/cache in `free` grows. The kernel reclaims it when memory runs short.
 - A block that is still being written is not compressed until it is full, the writer moves on to another block, or the file is closed.
 - Overwriting part of a compressed block means decompressing and recompressing all of it. This suits files that are written once and read many times, not heavy random rewriting.
+- Every file costs a few round trips between the kernel and the process, so copying many small files takes several times as long as on tmpfs.
 - Extended attributes and ACLs are not supported.
 
 ## Tests

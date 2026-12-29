@@ -2,6 +2,7 @@
 
 mod codec;
 mod daemon;
+mod device;
 mod file;
 mod fs;
 mod housekeeper;
@@ -13,6 +14,7 @@ mod tree;
 mod ttl;
 
 use std::io;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -91,7 +93,9 @@ struct Mount {
     #[arg(value_parser = clap::value_parser!(u16).range(1..=1024))]
     threads: Option<u16>,
 
-    /// The nice value of the threads that compress, as nice(1) takes it
+    /// The nice value of the threads that compress, as nice(1) takes it. They would otherwise
+    /// keep the one thread that serves requests waiting for the CPU [default: 5 more than that
+    /// thread has]
     #[arg(long, value_name = "N", allow_negative_numbers = true)]
     #[arg(value_parser = clap::value_parser!(i32).range(-20..=19))]
     nice: Option<i32>,
@@ -205,8 +209,9 @@ fn mount(args: &Mount) -> io::Result<()> {
     let cpus = thread::available_parallelism()?.get();
     let threads = args.threads.map_or(cpus, usize::from);
     let level = args.level.unwrap_or(-args.fast.unwrap_or(1));
+    let own_nice = Priority::current()?.nice.unwrap_or_default();
     let priority = Priority {
-        nice: args.nice,
+        nice: Some(args.nice.unwrap_or((own_nice + 5).min(19))),
         io: args.ionice,
     };
     let compressors = Pool::new("compress", threads, priority, move || {
@@ -226,17 +231,15 @@ fn mount(args: &Mount) -> io::Result<()> {
     if args.allow_other {
         config.acl = SessionACL::All;
     }
-    // One that waits for a lock leaves another to answer
-    config.n_threads = Some(cpus.max(2));
-
     let signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
     let policy = Policy {
         ttl: args.ttl,
         retention: args.retention,
     };
     let fs = ZstdMemFs::new(store, level, policy, &root);
-    let housekeeper = fs.housekeeper();
+    let (housekeeper, device) = (fs.housekeeper(), fs.device());
     let mut session = Session::new(fs, &mountpoint, &config)?;
+    device.open(session.as_fd())?;
     let notifier = session.notifier();
     thread::Builder::new()
         .name("housekeeper".into())

@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -222,6 +222,79 @@ fn names_work_as_in_any_file_system() {
     fs::remove_dir_all(path("many")).unwrap();
     assert_eq!(names(&mount.root), ["a", "b", "link", "symlink"]);
 }
+
+#[test]
+fn what_the_kernel_keeps_is_not_out_of_date() {
+    let mount = Mount::new(&["--ttl=2"]);
+    let blocks = |name| fs::metadata(mount.path(name)).unwrap().blocks() as usize * 512;
+    // While it is open, the last block is not compressed
+    let mut file = File::create(mount.path("log")).unwrap();
+    file.write_all(&log(100_000)).unwrap();
+    assert!(blocks("log") >= 100_000);
+    drop(file);
+    eventually("it takes less", || blocks("log") < 50_000);
+    assert_eq!(names(&mount.root), ["log"]);
+
+    let look = || {
+        (
+            names(&mount.root),
+            fs::metadata(&mount.root).unwrap().nlink(),
+        )
+    };
+    // Once to have it kept, and once more to see what was
+    look();
+    let (_, before) = look();
+    fs::create_dir(mount.path("dir")).unwrap();
+    fs::hard_link(mount.path("log"), mount.path("link")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(look().0, ["dir", "link", "log"]);
+        assert_eq!(look().1, before + 1);
+    }
+    assert_eq!(fs::metadata(mount.path("log")).unwrap().nlink(), 2);
+
+    // Removed by the file system itself, of which the kernel has to be told
+    eventually("the file expires", || names(&mount.root) == ["dir"]);
+    assert!(!mount.path("log").exists() && !mount.path("link").exists());
+}
+
+#[test]
+fn many_can_use_it_at_once() {
+    // Large blocks, so that requests come in while others are being answered
+    let mount = Mount::new(&["--block-size=1M"]);
+    let contents = log(8 * MIB);
+    fs::write(mount.path("log"), &contents).unwrap();
+    std::thread::scope(|scope| {
+        for reader in 0..8_usize {
+            let (mount, contents) = (&mount, &contents);
+            scope.spawn(move || {
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(mount.path("log"))
+                    .unwrap();
+                let mut at = reader * 1_234_567;
+                for i in 0..200 {
+                    at = (at * 31 + 4099) % (contents.len() - 4096) / 4096 * 4096;
+                    // Not through the page cache, so that each read is a request
+                    let mut buffer = Aligned([0; 4096]);
+                    file.seek(SeekFrom::Start(at as u64)).unwrap();
+                    file.read_exact(&mut buffer.0).unwrap();
+                    assert!(buffer.0[..] == contents[at..at + 4096], "at {at}");
+
+                    let name = mount.path(&format!("{reader}-{i}"));
+                    fs::write(&name, &contents[at..at + i]).unwrap();
+                    assert!(fs::read(&name).unwrap() == contents[at..at + i]);
+                }
+            });
+        }
+    });
+    assert_eq!(names(&mount.root).len(), 1 + 8 * 200);
+    assert_eq!(mount.stat("files"), 1 + 8 * 200);
+}
+
+/// What can be read into with `O_DIRECT`.
+#[repr(align(4096))]
+struct Aligned([u8; 4096]);
 
 #[test]
 fn a_full_file_system_says_so() {
@@ -490,15 +563,16 @@ fn it_stays_in_the_background_once_mounted() {
 fn it_fails_if_it_cannot_start_in_the_background() {
     let dir = tempfile::tempdir().unwrap();
     let mountpoint = dir.path().to_str().unwrap();
-    // There is not enough memory for that many threads
+    // That is too few for all that it opens
     let output = Command::new("sh")
-        .args(["-c", "ulimit -v 500000 && exec \"$@\"", "sh", PROGRAM])
-        .args(["mount", "--threads=1024", mountpoint])
+        .args(["-c", "ulimit -n 6 && exec \"$@\"", "sh", PROGRAM])
+        .args(["mount", mountpoint])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.starts_with("zstdmemfs: "), "{message:?}");
+    assert!(message.contains("Too many open files"), "{message:?}");
     assert!(processes_with(mountpoint).is_empty());
 }
 

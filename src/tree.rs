@@ -88,6 +88,11 @@ struct Entry {
     cookie: u64,
 }
 
+/// For how long the kernel may keep names and attributes that change only through it
+pub const VALID: Duration = Duration::from_secs(24 * 60 * 60);
+/// For how long it may keep the attributes of a file that is still being compressed
+const UNSETTLED_VALID: Duration = Duration::from_secs(1);
+
 /// The cookies of "." and "..", which come before all others
 const DOT: u64 = 1;
 const DOT_DOT: u64 = 2;
@@ -155,13 +160,19 @@ impl Node {
         matches!(self.body, Body::Directory(_))
     }
 
-    pub fn attr(&self, ino: u64) -> FileAttr {
+    /// The attributes, and for how long the kernel may keep them. It changes most itself, and
+    /// asks again after that, but not how much memory a file takes.
+    pub fn attr(&self, ino: u64) -> (FileAttr, Duration) {
+        let valid = match &self.body {
+            Body::File(file) if !file.is_settled() => UNSETTLED_VALID,
+            _ => VALID,
+        };
         let (size, allocated) = match &self.body {
             Body::File(file) => (file.size(), file.allocated()),
             Body::Symlink(target) => (target.len() as u64, 0),
             Body::Directory(_) | Body::Special(..) | Body::Gone => (0, 0),
         };
-        FileAttr {
+        let attr = FileAttr {
             ino: INodeNo(ino),
             size,
             // The memory that it takes, so that du(1) shows what compression makes of a file
@@ -181,7 +192,8 @@ impl Node {
             },
             blksize: 4096,
             flags: 0,
-        }
+        };
+        (attr, valid)
     }
 }
 
@@ -241,12 +253,12 @@ impl Tree {
     }
 
     /// The attributes of what goes by a name, now one more time known to the kernel.
-    pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<FileAttr, Errno> {
+    pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<(FileAttr, Duration), Errno> {
         let ino = self.find(parent, name)?.ok_or(Errno::ENOENT)?;
         self.known(ino)
     }
 
-    fn known(&self, ino: u64) -> Result<FileAttr, Errno> {
+    fn known(&self, ino: u64) -> Result<(FileAttr, Duration), Errno> {
         let node = self.get(ino)?;
         node.lookups.fetch_add(1, Relaxed);
         Ok(node.attr(ino))
@@ -268,7 +280,12 @@ impl Tree {
     }
 
     /// Name a new node.
-    pub fn add(&mut self, parent: u64, name: &OsStr, mut node: Node) -> Result<FileAttr, Errno> {
+    pub fn add(
+        &mut self,
+        parent: u64,
+        name: &OsStr,
+        mut node: Node,
+    ) -> Result<(FileAttr, Duration), Errno> {
         if self.find(parent, name)?.is_some() {
             return Err(Errno::EEXIST);
         }
@@ -292,7 +309,12 @@ impl Tree {
         self.known(ino)
     }
 
-    pub fn link(&mut self, ino: u64, parent: u64, name: &OsStr) -> Result<FileAttr, Errno> {
+    pub fn link(
+        &mut self,
+        ino: u64,
+        parent: u64,
+        name: &OsStr,
+    ) -> Result<(FileAttr, Duration), Errno> {
         if self.find(parent, name)?.is_some() {
             return Err(Errno::EEXIST);
         }

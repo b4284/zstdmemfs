@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use std::io::{self, IoSlice};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -25,6 +28,8 @@ pub struct File {
     /// Changed only with `blocks` locked, but read without
     size: AtomicU64,
     allocated: AtomicU64,
+    /// How many blocks the pool has yet to be done with
+    sealed: AtomicU64,
     blocks: RwLock<Blocks>,
     reader: Mutex<Reader>,
 }
@@ -75,6 +80,7 @@ impl File {
             store,
             size: AtomicU64::new(0),
             allocated: AtomicU64::new(0),
+            sealed: AtomicU64::new(0),
             blocks: RwLock::default(),
             reader: Mutex::default(),
         }
@@ -87,6 +93,25 @@ impl File {
     /// The memory that the contents take.
     pub fn allocated(&self) -> u64 {
         self.allocated.load(Relaxed)
+    }
+
+    /// Whether `allocated` stays as it is until something is written.
+    pub fn is_settled(&self) -> bool {
+        self.sealed.load(Acquire) == 0 && self.blocks.read().open.is_none()
+    }
+
+    /// How much there is to decompress for `len` bytes to be read, unless it is at hand.
+    pub fn to_decompress(&self, offset: u64, len: usize) -> usize {
+        let block_size = self.store.block_size() as u64;
+        let end = offset.saturating_add(len as u64);
+        let blocks = self.blocks.read();
+        let found = blocks
+            .blocks
+            .range(offset / block_size..end.div_ceil(block_size));
+        found
+            .filter(|(_, block)| matches!(block, Block::Frame(frame) if frame.stored().is_none()))
+            .map(|(_, block)| block.raw_len())
+            .sum()
     }
 
     /// Read up to `len` bytes, fewer only at the end of the file.
@@ -294,10 +319,12 @@ impl File {
         let Some(Block::Raw(raw)) = blocks.blocks.get(&index) else {
             return;
         };
+        self.sealed.fetch_add(1, Relaxed);
         let (file, raw) = (Arc::downgrade(self), raw.clone());
         self.store.compressors.submit(move |compressor| {
             if let Some(file) = file.upgrade() {
                 file.compress(index, &raw, compressor);
+                file.sealed.fetch_sub(1, Release);
             }
         });
     }

@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 use fuser::{
@@ -15,17 +15,13 @@ use fuser::{
 };
 use parking_lot::RwLock;
 
-use crate::file::{File, Usage};
+use crate::device::Device;
+use crate::file::{File, Pieces, Usage};
 use crate::housekeeper::{Housekeeper, Policy};
 use crate::stats::{self, Stats};
 use crate::store::Store;
-use crate::tree::{Body, Directory, Node, Tree};
+use crate::tree::{Body, Directory, Node, Tree, VALID};
 use crate::ttl::{self, Ttl};
-
-/// Names change only through the kernel, which can thus keep them. So do most attributes, but
-/// not how much memory a file takes
-const ENTRY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const ATTR_TTL: Duration = Duration::from_secs(1);
 
 /// What a file or directory counts as taking on top of its contents, about right for one with
 /// a name of ordinary length
@@ -38,6 +34,9 @@ struct Shared {
     store: Arc<Store>,
     housekeeper: Arc<Housekeeper>,
     level: i32,
+    device: Arc<Device>,
+    /// Whether the kernel can do without `opendir()`, which there is nothing to do for
+    opens_directories: AtomicBool,
 }
 
 impl ZstdMemFs {
@@ -62,12 +61,19 @@ impl ZstdMemFs {
             tree,
             store,
             level,
+            device: Arc::default(),
+            opens_directories: AtomicBool::new(false),
         }))
     }
 
     /// Someone has to have it run.
     pub fn housekeeper(&self) -> Arc<Housekeeper> {
         self.0.housekeeper.clone()
+    }
+
+    /// To be opened once it is mounted.
+    pub fn device(&self) -> Arc<Device> {
+        self.0.device.clone()
     }
 }
 
@@ -88,7 +94,7 @@ impl Shared {
         perm: u16,
         owner: Owner,
         open: bool,
-    ) -> Result<FileAttr, Errno> {
+    ) -> Result<(FileAttr, Duration), Errno> {
         if !self.housekeeper.make_room(NODE_SIZE) {
             return Err(Errno::ENOSPC);
         }
@@ -120,7 +126,7 @@ impl Shared {
         }
     }
 
-    fn setattr(&self, ino: INodeNo, changes: &SetAttr) -> Result<FileAttr, Errno> {
+    fn setattr(&self, ino: INodeNo, changes: &SetAttr) -> Result<(FileAttr, Duration), Errno> {
         if let Some(size) = changes.size {
             self.file(ino)?.truncate(size)?;
             self.housekeeper.check();
@@ -164,6 +170,35 @@ impl Shared {
         tree.set_ttl(request.ino, request.ttl())?;
         self.housekeeper.look();
         Ok(())
+    }
+
+    /// Reply to what removes a name. If that was the last of a node, it is freed only now, with
+    /// neither the tree locked nor the caller waiting.
+    fn reply_removed(self: &Arc<Self>, reply: ReplyEmpty, result: Result<Option<Node>, Errno>) {
+        match result {
+            Ok(removed) => {
+                reply.ok();
+                self.discard(removed);
+            }
+            Err(err) => reply.error(err),
+        }
+    }
+
+    fn discard(self: &Arc<Self>, node: Option<Node>) {
+        let Some(node) = node else {
+            return;
+        };
+        let large = matches!(&node.body, Body::File(file) if file.allocated() > LARGE);
+        let shared = self.clone();
+        let free = move || {
+            drop(node);
+            shared.housekeeper.check();
+        };
+        if large {
+            self.store.decompressors.submit(move |()| free());
+        } else {
+            free();
+        }
     }
 
     fn stats(&self) -> io::Result<Stats> {
@@ -218,54 +253,51 @@ impl Shared {
     }
 }
 
-fn reply_entry(reply: ReplyEntry, result: Result<FileAttr, Errno>) {
+fn reply_entry(reply: ReplyEntry, result: Result<(FileAttr, Duration), Errno>) {
     match result {
-        Ok(attr) => reply.entry_with_ttls(&ATTR_TTL, &ENTRY_TTL, &attr, Generation(0)),
+        Ok((attr, valid)) => reply.entry_with_ttls(&valid, &VALID, &attr, Generation(0)),
         Err(err) => reply.error(err),
     }
 }
 
-fn reply_attr(reply: ReplyAttr, result: Result<FileAttr, Errno>) {
+fn reply_attr(reply: ReplyAttr, result: Result<(FileAttr, Duration), Errno>) {
     match result {
-        Ok(attr) => reply.attr(&ATTR_TTL, &attr),
+        Ok((attr, valid)) => reply.attr(&valid, &attr),
         Err(err) => reply.error(err),
     }
 }
 
-/// Reply to what removes a name. If that was the last of a node, it is freed only now, with
-/// neither the tree locked nor the caller waiting.
-fn reply_removed(reply: ReplyEmpty, result: Result<Option<Node>, Errno>) {
-    match result {
-        Ok(removed) => {
-            reply.ok();
-            drop(removed);
-        }
-        Err(err) => reply.error(err),
-    }
-}
+/// How much may be read or written at a time with no more than a few microseconds going by
+const LITTLE: usize = 32 << 10;
+/// How much is not freed as quickly as that
+const LARGE: u64 = 1 << 20;
 
+// One thread serves all requests. What takes longer than looking something up it leaves to others:
+// decompressing, freeing what is large, and waiting for blocks to be compressed.
+//
 // What is not here is answered as not implemented, which the kernel remembers. For flush() and
 // fsync() it takes that as success, and there is nowhere to write to
 impl Filesystem for ZstdMemFs {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         // Not having it is no error, just slower
         let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
+        let without = config.add_capabilities(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
+        self.0.opens_directories.store(without.is_ok(), Relaxed);
         Ok(())
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _linger = self.0.device.linger();
         reply_entry(reply, self.0.tree.read().lookup(parent.0, name));
     }
 
     fn forget(&self, _: &Request, ino: INodeNo, nlookup: u64) {
         let gone = self.0.tree.write().forget(ino.0, nlookup);
-        if gone.is_some() {
-            drop(gone);
-            self.0.housekeeper.check();
-        }
+        self.0.discard(gone);
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        let _linger = self.0.device.linger();
         let attr = self.0.tree.read().get(ino.0).map(|node| node.attr(ino.0));
         reply_attr(reply, attr);
     }
@@ -279,6 +311,7 @@ impl Filesystem for ZstdMemFs {
         _: bool,
         reply: ReplyAttr,
     ) {
+        let _linger = self.0.device.linger();
         reply_attr(reply, self.0.setattr(ino, &changes));
     }
 
@@ -323,6 +356,7 @@ impl Filesystem for ZstdMemFs {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
+        let _linger = self.0.device.linger();
         let body = Body::Directory(Directory::default());
         reply_entry(
             reply,
@@ -331,13 +365,15 @@ impl Filesystem for ZstdMemFs {
     }
 
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _linger = self.0.device.linger();
         let removed = self.0.tree.write().unlink(parent.0, name);
-        reply_removed(reply, removed);
+        self.0.reply_removed(reply, removed);
     }
 
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _linger = self.0.device.linger();
         let removed = self.0.tree.write().rmdir(parent.0, name);
-        reply_removed(reply, removed);
+        self.0.reply_removed(reply, removed);
     }
 
     fn symlink(
@@ -365,10 +401,11 @@ impl Filesystem for ZstdMemFs {
         _: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        let _linger = self.0.device.linger();
         let mut tree = self.0.tree.write();
         let replaced = tree.rename(parent.0, name, new_parent.0, new_name, flags);
         drop(tree);
-        reply_removed(reply, replaced);
+        self.0.reply_removed(reply, replaced);
     }
 
     fn link(&self, _: &Request, ino: INodeNo, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -376,6 +413,7 @@ impl Filesystem for ZstdMemFs {
     }
 
     fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
+        let _linger = self.0.device.linger();
         match self.0.tree.read().open(ino.0) {
             // Contents change only through the kernel, which can thus keep what it has cached
             Ok(()) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
@@ -396,11 +434,12 @@ impl Filesystem for ZstdMemFs {
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
+        let _linger = self.0.device.linger();
         let body = self.0.new_file();
         match self.0.make(parent, name, body, mode.bits(), owner, true) {
-            Ok(attr) => reply.created_with_ttls(
-                &ATTR_TTL,
-                &ENTRY_TTL,
+            Ok((attr, valid)) => reply.created_with_ttls(
+                &valid,
+                &VALID,
                 &attr,
                 Generation(0),
                 FileHandle(0),
@@ -421,10 +460,25 @@ impl Filesystem for ZstdMemFs {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let read = |file: Arc<File>| Ok(file.read(offset, size as usize)?);
-        match self.0.file(ino).and_then(read) {
+        let file = match self.0.file(ino) {
+            Ok(file) => file,
+            Err(err) => return reply.error(err),
+        };
+        let len = size as usize;
+        let answer = move |pieces: io::Result<Pieces>| match pieces {
             Ok(pieces) => reply.data_vectored(&pieces.as_io_slices()),
-            Err(err) => reply.error(err),
+            Err(err) => reply.error(err.into()),
+        };
+        let device = &self.0.device;
+        if file.to_decompress(offset, len) <= LITTLE {
+            answer(file.read(offset, len));
+        } else if device.is_crowded() {
+            let decompressors = &self.0.store.decompressors;
+            decompressors.submit(move |()| answer(file.read(offset, len)));
+        } else {
+            let pieces = file.read(offset, len);
+            device.notice_crowd();
+            answer(pieces);
         }
     }
 
@@ -441,6 +495,7 @@ impl Filesystem for ZstdMemFs {
         reply: ReplyWrite,
     ) {
         if self.0.store.has_room(data.len()) {
+            let _linger = (data.len() <= LITTLE).then(|| self.0.device.linger());
             return self.0.reply_written(reply, self.0.write(ino, offset, data));
         }
         // Blocks that wait to be compressed count at their full size. There may be room once
@@ -466,6 +521,7 @@ impl Filesystem for ZstdMemFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
+        let _linger = self.0.device.linger();
         if let Ok(node) = self.0.tree.read().close(ino.0)
             && let Body::File(file) = &node.body
         {
@@ -478,6 +534,16 @@ impl Filesystem for ZstdMemFs {
         reply.ok();
     }
 
+    fn opendir(&self, _: &Request, _: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        if self.0.opens_directories.load(Relaxed) {
+            // The kernel opens directories itself from now on, as below
+            return reply.error(Errno::ENOSYS);
+        }
+        // Names change only through the kernel, which can thus keep a listing
+        let flags = FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE;
+        reply.opened(FileHandle(0), flags);
+    }
+
     fn readdir(
         &self,
         _: &Request,
@@ -486,6 +552,7 @@ impl Filesystem for ZstdMemFs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        let _linger = self.0.device.linger();
         let add = |ino, cookie, kind, name: &OsStr| reply.add(INodeNo(ino), cookie, kind, name);
         match self.0.tree.read().list(ino.0, offset, add) {
             Ok(()) => reply.ok(),
@@ -526,10 +593,18 @@ impl Filesystem for ZstdMemFs {
         const GET_TTL: u32 = ttl::GET as u32;
         const SET_TTL: u32 = ttl::SET as u32;
         let result = match cmd {
-            STATS => match self.0.stats() {
-                Ok(stats) => Ok(stats.as_bytes().to_vec()),
-                Err(err) => Err(err.into()),
-            },
+            // Goes through all files
+            STATS => {
+                let shared = self.0.clone();
+                return self
+                    .0
+                    .store
+                    .decompressors
+                    .submit(move |()| match shared.stats() {
+                        Ok(stats) => reply.ioctl(0, stats.as_bytes()),
+                        Err(err) => reply.error(err.into()),
+                    });
+            }
             GET_TTL => self.0.ttl(argument),
             SET_TTL => self.0.set_ttl(argument, request.uid()).map(|()| vec![]),
             _ => Err(Errno::ENOTTY),

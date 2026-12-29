@@ -19,7 +19,7 @@ process RSS   678.7 MiB
 contents      1 files, 1 directories
 kept          all files
 blocks        12406 of 128 KiB: 12406 compressed, 0 incompressible, 0 not compressed yet
-compression   --fast=1, 4 threads, nice 0, ionice none
+compression   --fast=1, 4 threads, nice 5, ionice none
 compressed    1.5 GiB into 642.8 MiB, at 313.2 MiB/s per thread
 decompressed  111532 blocks, 157 µs each; 669859 more were at hand
 $ umount /tmp/logs
@@ -53,7 +53,7 @@ sudo systemctl enable --now "zstdmemfs@$(systemd-escape --path /srv/logs).servic
 | `-l`, `--level N` | | 改用一般等級 1 到 22 |
 | `--block-size SIZE` | `128K` | 一次壓縮多少，4K 到 4M 之間的 2 的次方。越小 seek 越快，越大通常壓得越好 |
 | `-T`, `--threads N` | CPU 數 | 壓縮執行緒數 |
-| `--nice N` | 沿用 | 壓縮執行緒的 nice 值，-20 到 19 |
+| `--nice N` | 比程式其他部分多 5 | 壓縮執行緒的 nice 值，-20 到 19。預設讓它們禮讓負責回應的執行緒，免得互搶 CPU |
 | `--ionice CLASS[:LEVEL]` | 沿用 | 壓縮執行緒的 I/O 優先權：`idle`、`best-effort[:0-7]`、`realtime[:0-7]` |
 | `--size SIZE` | `50%` | 內容壓縮後最多佔多少記憶體，可寫 `4G` 或 `25%`。滿了之後寫入會得到 ENOSPC |
 | `--ttl TIME` | 不刪 | 檔案閒置這麼久就刪除，可寫 `90`（秒）、`30m`、`12h`、`7d`。個別檔案可以[另外指定](#個別檔案的-ttl) |
@@ -140,18 +140,18 @@ $ zstdmemfs ttl /srv/logs/*.log
 
 | 選項 | 壓縮比 | 寫入 MB/s | seek 中位數 µs | seek 99% µs |
 |---|---|---|---|---|
-| `--fast=1` | 2.41x | 803 | 154 | 354 |
-| `--fast=3` | 2.21x | 878 | 152 | 354 |
-| `--fast=10` | 1.77x | 800 | 136 | 264 |
-| `--fast=50` | 1.22x | 1171 | 90 | 216 |
-| `--level=1` | 3.65x | 666 | 181 | 382 |
-| `--level=3` | 3.47x | 644 | 171 | 337 |
-| `--level=9` | 3.70x | 141 | 173 | 317 |
-| `--block-size=16K` | 2.32x | 656 | 38 | 68 |
-| `--block-size=32K` | 2.37x | 763 | 56 | 122 |
-| `--block-size=64K` | 2.40x | 814 | 92 | 183 |
-| `--block-size=256K` | 2.45x | 619 | 288 | 528 |
-| `--block-size=1M` | 2.43x | 610 | 897 | 1368 |
+| `--fast=1` | 2.41x | 1047 | 123 | 181 |
+| `--fast=3` | 2.21x | 1082 | 118 | 160 |
+| `--fast=10` | 1.77x | 1009 | 107 | 154 |
+| `--fast=50` | 1.22x | 1208 | 69 | 109 |
+| `--level=1` | 3.65x | 1165 | 136 | 177 |
+| `--level=3` | 3.47x | 974 | 138 | 183 |
+| `--level=9` | 3.70x | 181 | 142 | 187 |
+| `--block-size=16K` | 2.32x | 764 | 37 | 64 |
+| `--block-size=32K` | 2.37x | 847 | 49 | 80 |
+| `--block-size=64K` | 2.40x | 900 | 74 | 123 |
+| `--block-size=256K` | 2.45x | 971 | 224 | 321 |
+| `--block-size=1M` | 2.43x | 948 | 724 | 1089 |
 
 隨機資料比真的 log 難壓。同樣的設定用在 [loghub](https://github.com/logpai/loghub) 的 16 份真實 log 樣本（共 4.3 MiB）上：
 
@@ -164,6 +164,24 @@ $ zstdmemfs ttl /srv/logs/*.log
 | `--level=3` | 9.3x |
 | `--level=9` | 10.5x |
 
+### 大量小檔案
+
+複製一個有 13.6 萬個檔案的 git repository（其中 7.6 萬個是 `.git` 裡的 loose objects），再執行 `git status`。單位是秒：
+
+| | tmpfs | zstdmemfs |
+|---|---|---|
+| `cp -r` | 2.0 | 10.7 |
+| 第一次 `git status` | 1.1 | 4.7 |
+| 之後的 `git status` | 0.08 | 0.10 |
+
+這和壓縮關係不大：壓縮總共只用了 1.4 秒的 CPU 時間，還分散在各執行緒。時間花在來回詢問上，每建立一個檔案，kernel 大約要向程式發出四次請求，每次都等到回覆才繼續，這是 FUSE 檔案系統共通的成本。第一次 `git status` 還會重讀所有檔案，在任何檔案系統上都一樣，因為複製出來的檔案有新的 inode 編號和時間。
+
+處理大型 repository 時，這些做法有幫助：
+
+- 複製前先執行 `git gc`，把 loose objects 打包成一個檔案。這個 repository 的複製時間因此減半。
+- 用 `xargs -P` 之類的方式同時執行多個 `cp`。同時四個比一個少花約 40% 的時間。
+- 用 `cp -a` 複製，並在複製出來的 repository 設定 `git config core.checkStat minimal`。第一次 `git status` 就不必重讀檔案，只要 0.9 秒。
+
 ### 自己量
 
 ```sh
@@ -171,6 +189,8 @@ $ zstdmemfs ttl /srv/logs/*.log
 bench/search.sh                             # 1000 萬行，約 3 分鐘
 bench/search.sh 1000000 /data --level=1     # 行數、放原始檔的目錄、掛載選項
 bench/options.sh                            # 需要 fio
+bench/compare.sh main                       # 和另一個版本比較：600 MB 的 log 與一個 repository
+                                            # 任何一項慢了 15% 就算失敗。需要 fio
 ```
 
 ## 限制
@@ -178,6 +198,7 @@ bench/options.sh                            # 需要 fio
 - 讀過的內容會由 kernel 以未壓縮的形式留在 page cache，所以 `free` 的 buff/cache 會變大。記憶體不夠時 kernel 會自行收回。
 - 正在寫入、還沒寫滿的區塊不壓縮，寫滿、換到別的區塊或關閉檔案時才壓縮。
 - 改寫已壓縮區塊的一部分，要先解壓整塊再重新壓縮，適合寫一次讀多次，不適合大量隨機改寫。
+- 每個檔案都要在 kernel 與程式之間來回幾次，所以複製大量小檔案要花 tmpfs 幾倍的時間。
 - 不支援 extended attributes 與 ACL。
 
 ## 測試
