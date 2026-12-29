@@ -30,7 +30,7 @@ impl Mount {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let process = Command::new(PROGRAM)
-            .arg("mount")
+            .args(["mount", "--foreground"])
             .args(args)
             .arg(&root)
             .env("NOTIFY_SOCKET", &socket)
@@ -361,6 +361,69 @@ fn a_signal_unmounts_even_if_files_are_open() {
     mount.signal("-TERM");
     assert!(mount.process.wait().unwrap().success());
     assert!(!mount.is_mounted());
+}
+
+/// The processes that have `argument` among those that they were started with.
+fn processes_with(argument: &str) -> Vec<String> {
+    let processes = fs::read_dir("/proc").unwrap();
+    processes
+        .map(|entry| entry.unwrap().path())
+        .filter(|process| {
+            let command = fs::read(process.join("cmdline")).unwrap_or_default();
+            let mut arguments = command.split(|&byte| byte == 0);
+            arguments.any(|found| found == argument.as_bytes())
+        })
+        .map(|process| process.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn it_stays_in_the_background_once_mounted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mountpoint = dir.path().file_name().unwrap().to_str().unwrap();
+    // This returns once nobody has standard output and error open any more
+    let output = Command::new(PROGRAM)
+        .args(["mount", mountpoint])
+        .current_dir(dir.path().parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!((output.stdout, output.stderr), (vec![], vec![]));
+
+    let [daemon] = &processes_with(mountpoint)[..] else {
+        panic!("not one process: {:?}", processes_with(mountpoint));
+    };
+    let on_disk = fs::metadata(dir.path().parent().unwrap()).unwrap().dev();
+    assert_ne!(fs::metadata(dir.path()).unwrap().dev(), on_disk);
+    fs::write(dir.path().join("log"), log(MIB)).unwrap();
+    assert_eq!(fs::read(dir.path().join("log")).unwrap(), log(MIB));
+
+    let process = Path::new("/proc").join(daemon);
+    assert_eq!(fs::read_link(process.join("cwd")).unwrap(), Path::new("/"));
+    let stat = fs::read_to_string(process.join("stat")).unwrap();
+    let session = stat.rsplit(") ").next().unwrap().split(' ').nth(3);
+    assert_eq!(session, Some(daemon.as_str()));
+
+    let killed = Command::new("kill").arg(daemon).status().unwrap();
+    assert!(killed.success());
+    eventually("it ends", || processes_with(mountpoint).is_empty());
+    assert_eq!(fs::metadata(dir.path()).unwrap().dev(), on_disk);
+}
+
+#[test]
+fn it_fails_if_it_cannot_start_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let mountpoint = dir.path().to_str().unwrap();
+    // There is not enough memory for that many threads
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -v 500000 && exec \"$@\"", "sh", PROGRAM])
+        .args(["mount", "--threads=1024", mountpoint])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.starts_with("zstdmemfs: "), "{message:?}");
+    assert!(processes_with(mountpoint).is_empty());
 }
 
 #[test]

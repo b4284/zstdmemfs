@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use parking_lot::{Mutex, RwLock};
 
 use crate::codec::Compressor;
+use crate::daemon::log;
 use crate::store::{Frame, MAX_BLOCK_SIZE, Raw, Store};
 
 /// How many bytes to decompress ahead of a reader that goes through a file in order
@@ -308,7 +309,7 @@ impl File {
         }
         let frame = match self.store.compress(raw.as_slice(), compressor) {
             Ok(frame) => frame,
-            Err(err) => return eprintln!("zstdmemfs: keeping a block uncompressed: {err}"),
+            Err(err) => return log(format_args!("keeping a block uncompressed: {err}")),
         };
         let mut blocks = self.blocks.write();
         if is_current(&blocks) {

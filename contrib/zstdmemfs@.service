@@ -7,7 +7,7 @@ Description=zstd-compressed in-memory file system on %f
 
 [Service]
 Type=notify
-ExecStart=/usr/local/bin/zstdmemfs mount --allow-other --nice=10 %f
+ExecStart=/usr/local/bin/zstdmemfs mount --foreground --allow-other --nice=10 %f
 
 [Install]
 WantedBy=multi-user.target

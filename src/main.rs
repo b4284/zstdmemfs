@@ -1,6 +1,7 @@
 //! An in-memory file system that keeps its contents zstd-compressed.
 
 mod codec;
+mod daemon;
 mod file;
 mod fs;
 mod housekeeper;
@@ -22,6 +23,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::codec::Compressor;
+use crate::daemon::{Starting, log};
 use crate::fs::ZstdMemFs;
 use crate::housekeeper::Policy;
 use crate::pool::Pool;
@@ -42,8 +44,8 @@ enum Command {
 
 /// Mount a new, empty file system, and serve it until it is unmounted
 ///
-/// Runs in the foreground. SIGINT and SIGTERM unmount, as umount(8) does. The contents are
-/// then gone.
+/// Returns once it is mounted, and serves it from the background. SIGINT and SIGTERM unmount, as
+/// umount(8) does. The contents are then gone.
 #[derive(Args)]
 struct Mount {
     /// The directory to mount on. The root of the file system takes its owner and mode
@@ -99,6 +101,11 @@ struct Mount {
     /// Let other users in, as far as the permissions of files do
     #[arg(long)]
     allow_other: bool,
+
+    /// Do not return but serve from the foreground, as a service manager wants it. Messages go
+    /// to standard error rather than to the system log
+    #[arg(long, short)]
+    foreground: bool,
 }
 
 /// Show how much a mounted file system holds, and in how much memory
@@ -118,7 +125,7 @@ fn main() -> ExitCode {
         Command::Stat(args) => (args.path.clone(), stat(&args)),
     };
     if let Err(err) = result {
-        eprintln!("zstdmemfs: {}: {err}", path.display());
+        log(format_args!("{}: {err}", path.display()));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -135,7 +142,8 @@ fn stat(args: &Stat) -> io::Result<()> {
 }
 
 fn mount(args: &Mount) -> io::Result<()> {
-    let root = std::fs::metadata(&args.mountpoint)?;
+    let mountpoint = args.mountpoint.canonicalize()?;
+    let root = std::fs::metadata(&mountpoint)?;
     if !root.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
@@ -145,6 +153,11 @@ fn mount(args: &Mount) -> io::Result<()> {
     {
         return Err(io::Error::other("--retention is larger than --size"));
     }
+    let starting = if args.foreground {
+        None
+    } else {
+        Some(Starting::fork()?)
+    };
     store::tune_allocator();
     let cpus = thread::available_parallelism()?.get();
     let threads = args.threads.map_or(cpus, usize::from);
@@ -180,31 +193,36 @@ fn mount(args: &Mount) -> io::Result<()> {
     };
     let fs = ZstdMemFs::new(store, level, policy, &root);
     let housekeeper = fs.housekeeper();
-    let mut session = Session::new(fs, &args.mountpoint, &config)?;
+    let mut session = Session::new(fs, &mountpoint, &config)?;
     let notifier = session.notifier();
     thread::Builder::new()
         .name("housekeeper".into())
         .spawn(move || housekeeper.run(&notifier))?;
     let unmounter = session.unmount_callable();
-    let mountpoint = args.mountpoint.clone();
     thread::spawn(move || unmount_on_signal(signals, unmounter, &mountpoint));
-    notify_ready()?;
+    match starting {
+        Some(starting) => starting.ready()?,
+        None => notify_ready()?,
+    }
     session.run()
 }
 
 fn unmount_on_signal(mut signals: Signals, mut unmounter: SessionUnmounter, mountpoint: &Path) {
     for _ in signals.forever() {
         if let Err(err) = unmounter.unmount() {
-            eprintln!("zstdmemfs: {}: cannot unmount: {err}", mountpoint.display());
+            log(format_args!(
+                "{}: cannot unmount: {err}",
+                mountpoint.display()
+            ));
             continue;
         }
         // That ends the session, and with it the process, unless files are still open. They
         // are not waited for: nobody can open more, and a service should stop when told to
         thread::sleep(Duration::from_secs(2));
-        eprintln!(
-            "zstdmemfs: {}: exiting with files open",
+        log(format_args!(
+            "{}: exiting with files open",
             mountpoint.display()
-        );
+        ));
         std::process::exit(0);
     }
 }

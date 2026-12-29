@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use fuser::{INodeNo, Notifier};
 use parking_lot::{Condvar, Mutex, RwLock};
 
+use crate::daemon::log;
 use crate::store::Store;
 use crate::tree::{Removed, Tree};
 
@@ -86,7 +87,10 @@ impl Housekeeper {
             let due = self.remove_unused(0);
             let removed = std::mem::take(&mut self.chores.lock().removed);
             for name in removed {
-                eprintln!("zstdmemfs: removed {}: no longer used", name.path.display());
+                log(format_args!(
+                    "removed {}: no longer used",
+                    name.path.display()
+                ));
                 // Fails if the kernel does not know the name, in which case it need not
                 let (parent, ino) = (INodeNo(name.parent), INodeNo(name.ino));
                 let _ = notifier.delete(parent, ino, &name.name);

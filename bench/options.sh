@@ -21,7 +21,7 @@ bytes=$(stat -c %s "$log")
 
 try() {
     local start copy ratio seek
-    "$bin/zstdmemfs" mount "$@" "$mount" &
+    "$bin/zstdmemfs" mount --foreground "$@" "$mount" &
     until mountpoint -q "$mount"; do sleep 0.05; done
     cat "$log" > /dev/null
     start=$EPOCHREALTIME

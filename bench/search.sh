@@ -25,7 +25,7 @@ disk=$dir/random-$lines.log
 [ -e "$disk" ] || "$bin/examples/genlog" "$lines" > "$disk"
 
 mount=$(mktemp -d)
-"$bin/zstdmemfs" mount "$@" "$mount" &
+"$bin/zstdmemfs" mount --foreground "$@" "$mount" &
 trap 'umount "$mount"; wait; rmdir "$mount"' EXIT
 until mountpoint -q "$mount"; do sleep 0.1; done
 cp "$disk" "$mount/log"
