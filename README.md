@@ -1,8 +1,10 @@
 # zstdmemfs
 
-放在記憶體裡、內容自動以 zstd 壓縮的檔案系統，用 Rust 和 FUSE 寫成。
+[繁體中文](README.zh-TW.md)
 
-把大 log 複製進去之後，`grep`、`less`、`tail` 等工具都能照常讀寫，看到的是原本的內容。檔案切成一塊一塊各自壓縮，所以 seek 到任何位置都只解壓碰到的區塊，不必從頭解起。
+An in-memory file system that transparently compresses its contents with zstd, written in Rust on top of FUSE.
+
+Copy a large log into it, and `grep`, `less`, `tail` and any other tool read and write it as usual, seeing the original contents. Files are split into blocks that are compressed independently, so seeking anywhere decompresses only the blocks that are touched, never the file from its start.
 
 ```console
 $ mkdir /tmp/logs
@@ -23,102 +25,102 @@ decompressed  111532 blocks, 157 µs each; 669859 more were at hand
 $ umount /tmp/logs
 ```
 
-掛載完成之前寫進去的東西會落在底下原本的目錄，所以在腳本裡請先等 `mountpoint -q /tmp/logs` 成功再複製。用 systemd 啟動則不必等，掛載完成後服務才算啟動。
+Anything written before the mount is complete ends up in the directory underneath, so a script should wait for `mountpoint -q /tmp/logs` to succeed before it copies files in. With systemd there is no need to wait: the service counts as started only once the file system is mounted.
 
-**內容只存在記憶體裡。** 卸載、程式結束或重開機之後就沒有了，請把原始檔留在別處。
+**The contents exist only in memory.** They are gone after an unmount, when the process ends, and after a reboot. Keep the original files somewhere else.
 
-## 安裝
+## Installation
 
-需要 Linux、Rust 1.88 以上與 C 編譯器。不需要 libfuse。一般使用者掛載時需要 `fusermount3`（多數發行版的 `fuse3` 套件），卸載用 `fusermount3 -u`。
+Requires Linux, Rust 1.88 or later and a C compiler. libfuse is not needed. To mount as an ordinary user you need `fusermount3` (in the `fuse3` package of most distributions), and `fusermount3 -u` to unmount.
 
 ```sh
 cargo build --release
 sudo install -m 755 target/release/zstdmemfs /usr/local/bin/
 ```
 
-要當成 systemd 服務，用 [`contrib/zstdmemfs@.service`](contrib/zstdmemfs@.service)：
+To run it as a systemd service, use [`contrib/zstdmemfs@.service`](contrib/zstdmemfs@.service):
 
 ```sh
 sudo cp contrib/zstdmemfs@.service /etc/systemd/system/
 sudo systemctl enable --now "zstdmemfs@$(systemd-escape --path /srv/logs).service"
 ```
 
-## 掛載選項
+## Mount options
 
-`zstdmemfs mount [選項] 掛載點` 會在前景執行，收到 SIGINT、SIGTERM 或 SIGHUP 就卸載並結束。
+`zstdmemfs mount [OPTIONS] MOUNTPOINT` runs in the foreground. On SIGINT, SIGTERM or SIGHUP it unmounts and exits.
 
-| 選項 | 預設 | 作用 |
+| Option | Default | Effect |
 |---|---|---|
-| `--fast[=N]` | `--fast=1` | 用 zstd 的快速等級壓縮。N 越大越快，但壓得越少 |
-| `-l`, `--level N` | | 改用一般等級 1 到 22 |
-| `--block-size SIZE` | `128K` | 一次壓縮多少，4K 到 4M 之間的 2 的次方。越小 seek 越快，越大通常壓得越好 |
-| `-T`, `--threads N` | CPU 數 | 壓縮執行緒數 |
-| `--nice N` | 沿用 | 壓縮執行緒的 nice 值，-20 到 19 |
-| `--ionice CLASS[:LEVEL]` | 沿用 | 壓縮執行緒的 I/O 優先權：`idle`、`best-effort[:0-7]`、`realtime[:0-7]` |
-| `--size SIZE` | `50%` | 內容壓縮後最多佔多少記憶體，可寫 `4G` 或 `25%`。滿了之後寫入會得到 ENOSPC |
-| `--ttl TIME` | 不刪 | 檔案閒置這麼久就刪除，可寫 `90`（秒）、`30m`、`12h`、`7d` |
-| `--retention SIZE` | 不刪 | 內容超過這個量就從最久沒用的檔案開始刪 |
-| `--allow-other` | 關 | 讓其他使用者也能存取，仍依檔案權限檢查 |
+| `--fast[=N]` | `--fast=1` | Compress with one of zstd's fast levels. A higher N is faster but compresses less |
+| `-l`, `--level N` | | Use a regular level instead, 1 to 22 |
+| `--block-size SIZE` | `128K` | How much to compress at a time, a power of two from 4K to 4M. Smaller blocks are faster to seek to, larger ones usually compress better |
+| `-T`, `--threads N` | number of CPUs | Number of compression threads |
+| `--nice N` | inherited | Nice value of the compression threads, -20 to 19 |
+| `--ionice CLASS[:LEVEL]` | inherited | I/O priority of the compression threads: `idle`, `best-effort[:0-7]` or `realtime[:0-7]` |
+| `--size SIZE` | `50%` | The most memory the contents may take after compression, such as `4G` or `25%`. Once it is full, writes fail with ENOSPC |
+| `--ttl TIME` | never remove | Remove files that have been idle for this long, such as `90` (seconds), `30m`, `12h` or `7d` |
+| `--retention SIZE` | never remove | Once the contents take more than this, remove files, least recently used first |
+| `--allow-other` | off | Let other users in, still subject to file permissions |
 
-`--nice` 和 `--ionice` 只影響壓縮執行緒，讀取時的解壓不受影響。壓縮執行緒本身不讀寫磁碟，所以 `--ionice` 只有在記憶體被換出到 swap 時才有作用。
+`--nice` and `--ionice` apply to the compression threads only, not to decompression when reading. The compression threads do no disk I/O of their own, so `--ionice` matters only when memory has been swapped out.
 
-### 自動清掉看完的檔案
+### Removing logs you are done with
 
-`--ttl` 和 `--retention` 預設都關閉，可以單獨用，也可以一起用：
+`--ttl` and `--retention` are both off by default. Use either one, or both together:
 
 ```sh
 zstdmemfs mount --ttl=12h --retention=4G /srv/logs
 ```
 
-- 開啟、關閉、寫入和 `touch` 都算「用過」，`ls` 不算。
-- 開著的檔案不會被刪，不論閒置多久。
-- `--retention` 算的是壓縮後的大小。它會留下最後關閉的那個檔案，即使單獨一個就超過上限，這樣剛放進來的檔案不會馬上消失。只有在 `--size` 也滿了、不刪它就寫不進新資料時，才會刪到它。
-- 刪掉的檔案會記在 stderr，總數可以從 `zstdmemfs stat` 看到。空目錄會留著。
+- Opening, closing, writing and `touch` count as use. `ls` does not.
+- A file that is open is never removed, however long it has been idle.
+- `--retention` counts the size after compression. It spares the file that was closed last, even if that file alone is over the limit, so that a file does not vanish right after it is copied in. That file is removed only if `--size` is reached as well and new data could not be written otherwise.
+- Removed files are logged to stderr, and `zstdmemfs stat` shows the totals. Empty directories are kept.
 
-## 看數字
+## Statistics
 
-`zstdmemfs stat PATH` 會顯示 PATH 所在的那個掛載，加上 `--json` 則輸出 JSON，大小以 byte 為單位。
+`zstdmemfs stat PATH` describes the mount that PATH is on. With `--json` it prints JSON, with sizes in bytes.
 
-| 欄位 | 意義 |
+| Field | Meaning |
 |---|---|
-| `raw size` | 檔案內容壓縮前的總量，不含 hole |
-| `allocated` | 內容實際配置的記憶體，含檔名與屬性，以及佔 `--size` 的比例 |
-| `ratio` | 前兩者相除 |
-| `process RSS` | 整個程式佔的實體記憶體，比 `allocated` 多出緩衝區、最多 16 MiB 的解壓快取，以及配置器的零頭 |
-| `kept` | ttl 與 retention 的設定，以及已經刪了多少 |
-| `blocks` | 壓縮過、壓不動而原樣保存、尚未壓縮的區塊數 |
-| `compressed` | 掛載以來壓縮的總量，與每個執行緒的速度 |
-| `decompressed` | 讀取時解壓的區塊數與平均時間，以及直接從快取拿到的次數 |
+| `raw size` | Total size of the file contents before compression, not counting holes |
+| `allocated` | Memory allocated for the contents, including names and attributes, and its share of `--size` |
+| `ratio` | The first divided by the second |
+| `process RSS` | Physical memory of the whole process. On top of `allocated`, this has buffers, a cache of up to 16 MiB of decompressed blocks, and allocator overhead |
+| `kept` | The ttl and retention settings, and how much has been removed so far |
+| `blocks` | Number of blocks that are compressed, incompressible and stored as they are, or not compressed yet |
+| `compressed` | Total compressed since the mount, and the speed per thread |
+| `decompressed` | Number of blocks decompressed for reads and the average time each took, and how often a block came straight from the cache |
 
-`du` 看到的是壓縮後的大小，`ls -l` 是原始大小，`df` 是佔 `--size` 多少。
+`du` shows sizes after compression, `ls -l` shows original sizes, and `df` shows how much of `--size` is in use.
 
-## 效能
+## Performance
 
-在 4 vCPU（Xeon 2.3 GHz）、15 GB 記憶體的虛擬機上量測，每次執行之間約有 25% 的誤差。
+Measured on a virtual machine with 4 vCPUs (Xeon 2.3 GHz) and 15 GB of memory. Results vary by about 25% from run to run.
 
-### regex 搜尋：磁碟上的原始檔與 zstdmemfs
+### Regex search: the raw file on disk and on zstdmemfs
 
-隨機產生的 1000 萬行 log，1.6 GB。要找的內容只出現在最後才會搜到的那一行，所以每次都搜完整個檔案。單位是秒，取三次的中位數。
+A randomly generated log of 10 million lines, 1.6 GB. The pattern matches only the line that the search reaches last, so every search goes through the whole file. Times are in seconds, the median of three runs.
 
-| page cache | 搜尋方式 | 磁碟原始檔 | zstdmemfs |
+| page cache | search | raw file on disk | zstdmemfs |
 |---|---|---|---|
-| cold | 由頭往尾，`grep -E` | 2.05 | 2.01 |
-| cold | 由尾往頭，seek 到檔尾再逐行往回 | 1.93 | 1.99 |
-| cold | 由尾往頭，`tac \| grep -E`（參考） | 10.70 | 9.35 |
-| warm | 由頭往尾，`grep -E` | 1.61 | 1.62 |
-| warm | 由尾往頭，seek 到檔尾再逐行往回 | 0.68 | 0.70 |
-| warm | 由尾往頭，`tac \| grep -E`（參考） | 1.86 | 1.85 |
+| cold | forward, `grep -E` | 2.05 | 2.01 |
+| cold | backward, seek to the end and go back line by line | 1.93 | 1.99 |
+| cold | backward, `tac \| grep -E` (for reference) | 10.70 | 9.35 |
+| warm | forward, `grep -E` | 1.61 | 1.62 |
+| warm | backward, seek to the end and go back line by line | 0.68 | 0.70 |
+| warm | backward, `tac \| grep -E` (for reference) | 1.86 | 1.85 |
 
-- 「cold」是先清掉 kernel 的 page cache 再搜，「warm」是整個檔案已經在 page cache 裡。
-- 由尾往頭用的是 [`bench/rsearch.rs`](bench/rsearch.rs)：先 seek 到檔尾，每次往回讀 128 KiB，在裡面一行一行往回比對。它的 regex 引擎與 grep 不同，所以由頭往尾與由尾往頭的時間不能直接互比。
-- 這台機器的磁碟循序讀取有 2.4 到 2.7 GB/s，很快，所以兩者差不多。瓶頸在磁碟時差距才會出現：例如循序讀取只有 200 MB/s 的磁碟，光讀完 1.6 GB 就要約 8 秒（這是計算，不是量測）。
-- `tac` 在 cold cache 下特別慢，因為它每次只往回讀一小塊。
+- "Cold" means that the kernel's page cache was dropped before the search, "warm" that the whole file was already in it.
+- The backward search is [`bench/rsearch.rs`](bench/rsearch.rs). It seeks to the end of the file, reads backward 128 KiB at a time, and matches line by line from the last line of each chunk to the first. Its regex engine is not the one in grep, so forward and backward times are not directly comparable.
+- The disk of this machine is fast, reading 2.4 to 2.7 GB/s sequentially, which is why the two are about equal. A difference appears only where the disk is the bottleneck. A disk that reads 200 MB/s, for example, needs about 8 seconds just to read 1.6 GB (calculated, not measured).
+- `tac` is especially slow with a cold cache because it reads backward in small pieces.
 
-### 壓縮等級與區塊大小
+### Compression level and block size
 
-同樣的隨機 log，200 萬行，325 MB。seek 是跳過 page cache、在隨機位置讀 4 KiB 的時間。
+The same kind of random log, with 2 million lines, 325 MB. A seek is the time to read 4 KiB at a random position, bypassing the page cache.
 
-| 選項 | 壓縮比 | 寫入 MB/s | seek 中位數 µs | seek 99% µs |
+| option | ratio | write, MB/s | seek, median µs | seek, 99th percentile µs |
 |---|---|---|---|---|
 | `--fast=1` | 2.41x | 803 | 154 | 354 |
 | `--fast=3` | 2.21x | 878 | 152 | 354 |
@@ -133,9 +135,9 @@ zstdmemfs mount --ttl=12h --retention=4G /srv/logs
 | `--block-size=256K` | 2.45x | 619 | 288 | 528 |
 | `--block-size=1M` | 2.43x | 610 | 897 | 1368 |
 
-隨機資料比真的 log 難壓。同樣的設定用在 [loghub](https://github.com/logpai/loghub) 的 16 份真實 log 樣本（共 4.3 MiB）上：
+Random data is harder to compress than real logs. These are the ratios for the 16 samples of real logs from [loghub](https://github.com/logpai/loghub), 4.3 MiB in total:
 
-| 選項 | 壓縮比 |
+| option | ratio |
 |---|---|
 | `--fast=1` | 7.2x |
 | `--fast=3` | 6.3x |
@@ -144,26 +146,26 @@ zstdmemfs mount --ttl=12h --retention=4G /srv/logs
 | `--level=3` | 9.3x |
 | `--level=9` | 10.5x |
 
-### 自己量
+### Running the benchmarks
 
 ```sh
-# 都需要 root，才能清掉 page cache
-bench/search.sh                             # 1000 萬行，約 3 分鐘
-bench/search.sh 1000000 /data --level=1     # 行數、放原始檔的目錄、掛載選項
-bench/options.sh                            # 需要 fio
+# All need root, to drop the page cache
+bench/search.sh                             # 10 million lines, about 3 minutes
+bench/search.sh 1000000 /data --level=1     # lines, directory for the raw file, mount options
+bench/options.sh                            # needs fio
 ```
 
-## 限制
+## Limitations
 
-- 讀過的內容會由 kernel 以未壓縮的形式留在 page cache，所以 `free` 的 buff/cache 會變大。記憶體不夠時 kernel 會自行收回。
-- 正在寫入、還沒寫滿的區塊不壓縮，寫滿、換到別的區塊或關閉檔案時才壓縮。
-- 改寫已壓縮區塊的一部分，要先解壓整塊再重新壓縮，適合寫一次讀多次，不適合大量隨機改寫。
-- 不支援 extended attributes 與 ACL。
+- The kernel keeps what has been read in its page cache, uncompressed, so buff/cache in `free` grows. The kernel reclaims it when memory runs short.
+- A block that is still being written is not compressed until it is full, the writer moves on to another block, or the file is closed.
+- Overwriting part of a compressed block means decompressing and recompressing all of it. This suits files that are written once and read many times, not heavy random rewriting.
+- Extended attributes and ACLs are not supported.
 
-## 測試
+## Tests
 
 ```sh
-cargo test    # 會實際掛載，需要能用 FUSE
+cargo test    # mounts for real, so FUSE has to be usable
 ```
 
-另外用 [fsx](https://github.com/asomers/fsx-rs) 與 [pjdfstest](https://github.com/saidsay-so/pjdfstest) 檢查過：fsx 在 4K、64K、128K 區塊與 level 3 下的隨機讀寫都沒有資料錯誤，pjdfstest 的 398 項中 384 項通過、0 失敗，其餘 14 項沒有執行（13 項需要唯讀掛載，1 項測 hard link 數量上限）。
+It has also been checked with [fsx](https://github.com/asomers/fsx-rs) and [pjdfstest](https://github.com/saidsay-so/pjdfstest). Random reads and writes by fsx found no data errors with blocks of 4K, 64K and 128K, nor at level 3. Of the 398 tests in pjdfstest, 384 passed and none failed. The other 14 were not run: 13 need a read-only mount, and 1 tests the maximum number of hard links.
