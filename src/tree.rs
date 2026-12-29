@@ -12,6 +12,7 @@ use fuser::{Errno, FileAttr, FileType, INodeNo, RenameFlags};
 
 use crate::file::File;
 use crate::store::Charge;
+use crate::ttl::Ttl;
 
 pub const ROOT: u64 = 1;
 const NAME_MAX: usize = 255;
@@ -21,6 +22,7 @@ pub struct Tree {
     nodes: HashMap<u64, Node>,
     last: u64,
     epoch: Instant,
+    has_ttls: bool,
 }
 
 pub struct Node {
@@ -40,6 +42,7 @@ pub struct Node {
     /// When it was last opened, closed or had its attributes set, in nanoseconds since the
     /// epoch of the tree. What is open is in use
     used_at: AtomicU64,
+    pub ttl: Ttl,
     _charge: Charge,
 }
 
@@ -57,6 +60,7 @@ pub enum Body {
 pub struct Idle {
     pub ino: u64,
     pub used_at: Duration,
+    pub ttl: Ttl,
     pub allocated: u64,
 }
 
@@ -127,6 +131,7 @@ impl Node {
             lookups: AtomicU64::new(0),
             opens: AtomicU64::new(0),
             used_at: AtomicU64::new(0),
+            ttl: Ttl::Default,
             _charge: charge,
         }
     }
@@ -186,6 +191,7 @@ impl Tree {
             nodes: HashMap::from([(ROOT, root)]),
             last: ROOT,
             epoch: Instant::now(),
+            has_ttls: false,
         };
         if let Ok(root) = tree.directory_mut(ROOT) {
             root.parent = ROOT;
@@ -420,6 +426,27 @@ impl Tree {
         Ok(node)
     }
 
+    pub fn ttl(&self, ino: u64) -> Result<Ttl, Errno> {
+        let node = self.get(ino)?;
+        matches!(node.body, Body::File(_))
+            .then_some(node.ttl)
+            .ok_or(Errno::EINVAL)
+    }
+
+    /// Give a file a ttl, which counts from now.
+    pub fn set_ttl(&mut self, ino: u64, ttl: Ttl) -> Result<(), Errno> {
+        self.ttl(ino)?;
+        self.used(ino)?;
+        self.get_mut(ino)?.ttl = ttl;
+        self.has_ttls |= ttl != Ttl::Default;
+        Ok(())
+    }
+
+    /// Whether a file has ever had a ttl of its own.
+    pub fn has_ttls(&self) -> bool {
+        self.has_ttls
+    }
+
     /// The files that nobody has open, those first that have not been used for longest.
     pub fn idle(&self) -> Vec<Idle> {
         let mut idle = Vec::new();
@@ -431,6 +458,7 @@ impl Tree {
                 idle.push(Idle {
                     ino,
                     used_at: Duration::from_nanos(node.used_at.load(Relaxed)),
+                    ttl: node.ttl,
                     allocated: file.allocated(),
                 });
             }

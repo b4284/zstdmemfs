@@ -10,6 +10,7 @@ mod priority;
 mod stats;
 mod store;
 mod tree;
+mod ttl;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use crate::pool::Pool;
 use crate::priority::{IoPriority, Priority};
 use crate::stats::Stats;
 use crate::store::Store;
+use crate::ttl::Ttl;
 
 /// An in-memory file system that keeps its contents zstd-compressed.
 ///
@@ -40,6 +42,7 @@ use crate::store::Store;
 enum Command {
     Mount(Mount),
     Stat(Stat),
+    Ttl(TtlOf),
 }
 
 /// Mount a new, empty file system, and serve it until it is unmounted
@@ -57,7 +60,8 @@ struct Mount {
     size: u64,
 
     /// Remove files that have been neither open nor touched for this long: a number of seconds,
-    /// or with m, h or d of a larger unit [default: never]
+    /// or with m, h or d of a larger unit. A file can have a ttl of its own instead, which
+    /// `zstdmemfs ttl` sets [default: never]
     #[arg(long, value_name = "TIME", value_parser = parse_ttl)]
     ttl: Option<Duration>,
 
@@ -119,16 +123,55 @@ struct Stat {
     json: bool,
 }
 
+/// Show or set how long files are kept once they are no longer used
+///
+/// A file keeps its ttl when it is renamed or written to again. One that is open is never
+/// removed.
+#[derive(Args)]
+struct TtlOf {
+    /// Files on a mounted file system
+    #[arg(required = true, value_name = "FILE")]
+    files: Vec<PathBuf>,
+
+    /// Remove the files once they have been neither open nor touched for this long from now on: a
+    /// number of seconds, or with m, h or d of a larger unit. It can also be `never`, or
+    /// `default` for the --ttl of the mount. Only their owner and root may set it
+    #[arg(long, value_name = "TIME", value_parser = parse_file_ttl)]
+    set: Option<Ttl>,
+}
+
 fn main() -> ExitCode {
-    let (path, result) = match Command::parse() {
-        Command::Mount(args) => (args.mountpoint.clone(), mount(&args)),
-        Command::Stat(args) => (args.path.clone(), stat(&args)),
+    let ok = match Command::parse() {
+        Command::Mount(args) => explain(&args.mountpoint, mount(&args)),
+        Command::Stat(args) => explain(&args.path, stat(&args)),
+        Command::Ttl(args) => {
+            let failed = |file: &&PathBuf| !explain(file, ttl_of(file, args.set));
+            args.files.iter().filter(failed).count() == 0
+        }
     };
-    if let Err(err) = result {
-        log(format_args!("{}: {err}", path.display()));
-        return ExitCode::FAILURE;
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
-    ExitCode::SUCCESS
+}
+
+/// Say what went wrong with `path`, if anything did. Returns whether all went well.
+fn explain(path: &Path, result: io::Result<()>) -> bool {
+    if let Err(err) = &result {
+        log(format_args!("{}: {err}", path.display()));
+    }
+    result.is_ok()
+}
+
+fn ttl_of(file: &Path, set: Option<Ttl>) -> io::Result<()> {
+    match set {
+        Some(ttl) => ttl::set(file, ttl),
+        None => {
+            println!("{}: {}", file.display(), ttl::Shown::of(file)?);
+            Ok(())
+        }
+    }
 }
 
 fn stat(args: &Stat) -> io::Result<()> {
@@ -297,6 +340,14 @@ fn parse_ttl(text: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(u64::from(number) * unit))
 }
 
+fn parse_file_ttl(text: &str) -> Result<Ttl, String> {
+    match text {
+        "never" => Ok(Ttl::Never),
+        "default" => Ok(Ttl::Default),
+        _ => parse_ttl(text).map(Ttl::After),
+    }
+}
+
 fn parse_block_size(text: &str) -> Result<usize, String> {
     let size = parse_size(text)?;
     if !size.is_power_of_two() || !(4096..=store::MAX_BLOCK_SIZE as u64).contains(&size) {
@@ -339,5 +390,12 @@ mod tests {
         for wrong in ["", "0", "0h", "h", "2w", "-1", "1.5h"] {
             assert!(parse_ttl(wrong).is_err(), "{wrong:?} parses");
         }
+        assert_eq!(parse_file_ttl("never"), Ok(Ttl::Never));
+        assert_eq!(parse_file_ttl("default"), Ok(Ttl::Default));
+        assert_eq!(
+            parse_file_ttl("2m"),
+            Ok(Ttl::After(Duration::from_secs(120)))
+        );
+        assert!(parse_file_ttl("Never").is_err());
     }
 }

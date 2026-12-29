@@ -8,7 +8,7 @@ Copy a large log into it, and `grep`, `less`, `tail` and any other tool read and
 
 ```console
 $ mkdir /tmp/logs
-$ zstdmemfs mount /tmp/logs &
+$ zstdmemfs mount /tmp/logs
 $ cp app.log /tmp/logs/
 $ grep -E 'status=5[0-9]{2}' /tmp/logs/app.log
 $ zstdmemfs stat /tmp/logs
@@ -24,8 +24,6 @@ compressed    1.5 GiB into 642.8 MiB, at 313.2 MiB/s per thread
 decompressed  111532 blocks, 157 µs each; 669859 more were at hand
 $ umount /tmp/logs
 ```
-
-Anything written before the mount is complete ends up in the directory underneath, so a script should wait for `mountpoint -q /tmp/logs` to succeed before it copies files in. With systemd there is no need to wait: the service counts as started only once the file system is mounted.
 
 **The contents exist only in memory.** They are gone after an unmount, when the process ends, and after a reboot. Keep the original files somewhere else.
 
@@ -47,7 +45,7 @@ sudo systemctl enable --now "zstdmemfs@$(systemd-escape --path /srv/logs).servic
 
 ## Mount options
 
-`zstdmemfs mount [OPTIONS] MOUNTPOINT` runs in the foreground. On SIGINT, SIGTERM or SIGHUP it unmounts and exits.
+`zstdmemfs mount [OPTIONS] MOUNTPOINT` returns once the file system is mounted, so files can be copied in right away, and a process in the background serves it until it is unmounted. If mounting fails, the command says why and exits with 1. SIGINT, SIGTERM and SIGHUP also make the process unmount and exit.
 
 | Option | Default | Effect |
 |---|---|---|
@@ -58,9 +56,10 @@ sudo systemctl enable --now "zstdmemfs@$(systemd-escape --path /srv/logs).servic
 | `--nice N` | inherited | Nice value of the compression threads, -20 to 19 |
 | `--ionice CLASS[:LEVEL]` | inherited | I/O priority of the compression threads: `idle`, `best-effort[:0-7]` or `realtime[:0-7]` |
 | `--size SIZE` | `50%` | The most memory the contents may take after compression, such as `4G` or `25%`. Once it is full, writes fail with ENOSPC |
-| `--ttl TIME` | never remove | Remove files that have been idle for this long, such as `90` (seconds), `30m`, `12h` or `7d` |
+| `--ttl TIME` | never remove | Remove files that have been idle for this long, such as `90` (seconds), `30m`, `12h` or `7d`. Single files can [have their own](#a-ttl-for-a-single-file) |
 | `--retention SIZE` | never remove | Once the contents take more than this, remove files, least recently used first |
 | `--allow-other` | off | Let other users in, still subject to file permissions |
+| `-f`, `--foreground` | off | Stay in the foreground, for a service manager such as systemd. Messages then go to stderr rather than to the system log |
 
 `--nice` and `--ionice` apply to the compression threads only, not to decompression when reading. The compression threads do no disk I/O of their own, so `--ionice` matters only when memory has been swapped out.
 
@@ -75,7 +74,26 @@ zstdmemfs mount --ttl=12h --retention=4G /srv/logs
 - Opening, closing, writing and `touch` count as use. `ls` does not.
 - A file that is open is never removed, however long it has been idle.
 - `--retention` counts the size after compression. It spares the file that was closed last, even if that file alone is over the limit, so that a file does not vanish right after it is copied in. That file is removed only if `--size` is reached as well and new data could not be written otherwise.
-- Removed files are logged to stderr, and `zstdmemfs stat` shows the totals. Empty directories are kept.
+- Removed files are recorded in the system log (on stderr with `--foreground`), and `zstdmemfs stat` shows the totals. Empty directories are kept.
+
+### A TTL for a single file
+
+`zstdmemfs ttl` gives files a TTL of their own, which takes the place of `--ttl`. It works on a mount without `--ttl` as well:
+
+```console
+$ zstdmemfs ttl --set 30m /srv/logs/debug.log
+$ zstdmemfs ttl --set never /srv/logs/incident.log
+$ zstdmemfs ttl /srv/logs/*.log
+/srv/logs/app.log: 12h (default)
+/srv/logs/debug.log: 30m
+/srv/logs/incident.log: never
+```
+
+- The time counts from the moment the TTL is set, and starts again whenever the file is used. Showing the TTL does not count as use.
+- `--set default` goes back to the `--ttl` of the mount.
+- A file keeps its TTL when it is renamed or overwritten in place. A new file starts with the default, even under a name that was used before.
+- Only the owner of a file and root can set its TTL.
+- `--retention` still applies, even to files whose TTL is `never`.
 
 ## Statistics
 
@@ -87,7 +105,7 @@ zstdmemfs mount --ttl=12h --retention=4G /srv/logs
 | `allocated` | Memory allocated for the contents, including names and attributes, and its share of `--size` |
 | `ratio` | The first divided by the second |
 | `process RSS` | Physical memory of the whole process. On top of `allocated`, this has buffers, a cache of up to 16 MiB of decompressed blocks, and allocator overhead |
-| `kept` | The ttl and retention settings, and how much has been removed so far |
+| `kept` | The ttl and retention settings, how many files have a ttl of their own, and how much has been removed so far |
 | `blocks` | Number of blocks that are compressed, incompressible and stored as they are, or not compressed yet |
 | `compressed` | Total compressed since the mount, and the speed per thread |
 | `decompressed` | Number of blocks decompressed for reads and the average time each took, and how often a block came straight from the cache |

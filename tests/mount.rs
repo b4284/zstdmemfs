@@ -281,6 +281,82 @@ fn unused_files_expire() {
 }
 
 #[test]
+fn files_can_have_a_ttl_of_their_own() {
+    let mount = Mount::new(&["--ttl=3"]);
+    let ttl = |args: &[&str]| {
+        let output = Command::new(PROGRAM)
+            .current_dir(&mount.root)
+            .arg("ttl")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.success(), String::from_utf8(text).unwrap())
+    };
+    let set = |args: &[&str]| assert_eq!(ttl(args), (true, String::new()));
+    for name in ["default", "long", "never", "open", "reset", "short"] {
+        fs::write(mount.path(name), name).unwrap();
+    }
+    fs::create_dir(mount.path("dir")).unwrap();
+    symlink("long", mount.path("link")).unwrap();
+
+    set(&["--set=1", "short", "open"]);
+    set(&["--set=1h", "link"]);
+    set(&["--set=never", "never", "reset"]);
+    let open = File::open(mount.path("open")).unwrap();
+    let shown = "short: 1s\nlong: 1h\nnever: never\ndefault: 3s (default)\n";
+    assert_eq!(
+        ttl(&["short", "long", "never", "default"]),
+        (true, shown.into())
+    );
+    assert_eq!(mount.stat("own_ttl_files"), 5);
+    let (ok, message) = ttl(&["dir", "nowhere", "never"]);
+    assert!(!ok && message.starts_with("never: never\n"), "{message}");
+    assert!(message.contains("dir: not a regular file\n"), "{message}");
+    assert!(message.contains("nowhere: No such file"), "{message}");
+
+    // Looking at it is not using the file
+    eventually("the short one expires", || {
+        ttl(&["short"]);
+        !mount.path("short").exists()
+    });
+    assert_eq!(names(&mount.root).len(), 7);
+    eventually("the default one expires", || {
+        !mount.path("default").exists()
+    });
+    // Renamed, and written to again
+    fs::rename(mount.path("never"), mount.path("renamed")).unwrap();
+    fs::write(mount.path("renamed"), "something else").unwrap();
+    assert_eq!(ttl(&["renamed"]).1, "renamed: never\n");
+    assert_eq!(
+        names(&mount.root),
+        ["dir", "link", "long", "open", "renamed", "reset"]
+    );
+
+    set(&["--set=default", "reset"]);
+    drop(open);
+    eventually("the closed one expires", || !mount.path("open").exists());
+    assert!(mount.path("reset").exists());
+    eventually("the one reset expires", || !mount.path("reset").exists());
+    assert_eq!(names(&mount.root), ["dir", "link", "long", "renamed"]);
+}
+
+#[test]
+fn files_can_have_a_ttl_where_others_have_none() {
+    let mount = Mount::new(&[]);
+    fs::write(mount.path("kept"), "for good").unwrap();
+    fs::write(mount.path("removed"), "soon").unwrap();
+    let output = Command::new(PROGRAM)
+        .args(["ttl", "--set=1"])
+        .arg(mount.path("removed"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    eventually("it expires", || !mount.path("removed").exists());
+    assert!(mount.path("kept").exists());
+}
+
+#[test]
 fn retention_removes_what_was_not_used_for_longest() {
     let mount = Mount::new(&["--size=16M", "--retention=10M"]);
     let write = |name| fs::write(mount.path(name), noise(3 * MIB)).unwrap();

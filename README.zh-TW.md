@@ -8,7 +8,7 @@
 
 ```console
 $ mkdir /tmp/logs
-$ zstdmemfs mount /tmp/logs &
+$ zstdmemfs mount /tmp/logs
 $ cp app.log /tmp/logs/
 $ grep -E 'status=5[0-9]{2}' /tmp/logs/app.log
 $ zstdmemfs stat /tmp/logs
@@ -24,8 +24,6 @@ compressed    1.5 GiB into 642.8 MiB, at 313.2 MiB/s per thread
 decompressed  111532 blocks, 157 µs each; 669859 more were at hand
 $ umount /tmp/logs
 ```
-
-掛載完成之前寫進去的東西會落在底下原本的目錄，所以在腳本裡請先等 `mountpoint -q /tmp/logs` 成功再複製。用 systemd 啟動則不必等，掛載完成後服務才算啟動。
 
 **內容只存在記憶體裡。** 卸載、程式結束或重開機之後就沒有了，請把原始檔留在別處。
 
@@ -47,7 +45,7 @@ sudo systemctl enable --now "zstdmemfs@$(systemd-escape --path /srv/logs).servic
 
 ## 掛載選項
 
-`zstdmemfs mount [選項] 掛載點` 會在前景執行，收到 SIGINT、SIGTERM 或 SIGHUP 就卸載並結束。
+`zstdmemfs mount [選項] 掛載點` 掛載完成後就會返回，可以馬上複製檔案進去，之後由背景的程式提供服務，直到卸載為止。掛載失敗時會說明原因並以 1 結束。背景程式收到 SIGINT、SIGTERM 或 SIGHUP 也會卸載並結束。
 
 | 選項 | 預設 | 作用 |
 |---|---|---|
@@ -58,9 +56,10 @@ sudo systemctl enable --now "zstdmemfs@$(systemd-escape --path /srv/logs).servic
 | `--nice N` | 沿用 | 壓縮執行緒的 nice 值，-20 到 19 |
 | `--ionice CLASS[:LEVEL]` | 沿用 | 壓縮執行緒的 I/O 優先權：`idle`、`best-effort[:0-7]`、`realtime[:0-7]` |
 | `--size SIZE` | `50%` | 內容壓縮後最多佔多少記憶體，可寫 `4G` 或 `25%`。滿了之後寫入會得到 ENOSPC |
-| `--ttl TIME` | 不刪 | 檔案閒置這麼久就刪除，可寫 `90`（秒）、`30m`、`12h`、`7d` |
+| `--ttl TIME` | 不刪 | 檔案閒置這麼久就刪除，可寫 `90`（秒）、`30m`、`12h`、`7d`。個別檔案可以[另外指定](#個別檔案的-ttl) |
 | `--retention SIZE` | 不刪 | 內容超過這個量就從最久沒用的檔案開始刪 |
 | `--allow-other` | 關 | 讓其他使用者也能存取，仍依檔案權限檢查 |
+| `-f`, `--foreground` | 關 | 留在前景執行，給 systemd 之類的服務管理程式用。訊息會寫到 stderr，而不是系統日誌 |
 
 `--nice` 和 `--ionice` 只影響壓縮執行緒，讀取時的解壓不受影響。壓縮執行緒本身不讀寫磁碟，所以 `--ionice` 只有在記憶體被換出到 swap 時才有作用。
 
@@ -75,7 +74,26 @@ zstdmemfs mount --ttl=12h --retention=4G /srv/logs
 - 開啟、關閉、寫入和 `touch` 都算「用過」，`ls` 不算。
 - 開著的檔案不會被刪，不論閒置多久。
 - `--retention` 算的是壓縮後的大小。它會留下最後關閉的那個檔案，即使單獨一個就超過上限，這樣剛放進來的檔案不會馬上消失。只有在 `--size` 也滿了、不刪它就寫不進新資料時，才會刪到它。
-- 刪掉的檔案會記在 stderr，總數可以從 `zstdmemfs stat` 看到。空目錄會留著。
+- 刪掉的檔案會記在系統日誌（用 `--foreground` 時是 stderr），總數可以從 `zstdmemfs stat` 看到。空目錄會留著。
+
+### 個別檔案的 TTL
+
+`zstdmemfs ttl` 可以讓檔案有自己的 TTL，取代掛載時的 `--ttl`。掛載時沒有給 `--ttl` 也能用：
+
+```console
+$ zstdmemfs ttl --set 30m /srv/logs/debug.log
+$ zstdmemfs ttl --set never /srv/logs/incident.log
+$ zstdmemfs ttl /srv/logs/*.log
+/srv/logs/app.log: 12h (default)
+/srv/logs/debug.log: 30m
+/srv/logs/incident.log: never
+```
+
+- 時間從設定的當下開始算，之後每次用到檔案就重新計時。查看 TTL 不算用過。
+- `--set default` 會改回使用掛載時的 `--ttl`。
+- 檔案改名或直接覆寫內容時，TTL 會保留。新建立的檔案一律從預設值開始，即使名稱以前用過。
+- 只有檔案的擁有者和 root 可以設定。
+- `--retention` 仍然有效，TTL 設為 `never` 的檔案也可能因此被刪。
 
 ## 看數字
 
@@ -87,7 +105,7 @@ zstdmemfs mount --ttl=12h --retention=4G /srv/logs
 | `allocated` | 內容實際配置的記憶體，含檔名與屬性，以及佔 `--size` 的比例 |
 | `ratio` | 前兩者相除 |
 | `process RSS` | 整個程式佔的實體記憶體，比 `allocated` 多出緩衝區、最多 16 MiB 的解壓快取，以及配置器的零頭 |
-| `kept` | ttl 與 retention 的設定，以及已經刪了多少 |
+| `kept` | ttl 與 retention 的設定、有多少檔案另外指定了 ttl，以及已經刪了多少 |
 | `blocks` | 壓縮過、壓不動而原樣保存、尚未壓縮的區塊數 |
 | `compressed` | 掛載以來壓縮的總量，與每個執行緒的速度 |
 | `decompressed` | 讀取時解壓的區塊數與平均時間，以及直接從快取拿到的次數 |

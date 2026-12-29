@@ -20,6 +20,7 @@ use crate::housekeeper::{Housekeeper, Policy};
 use crate::stats::{self, Stats};
 use crate::store::Store;
 use crate::tree::{Body, Directory, Node, Tree};
+use crate::ttl::{self, Ttl};
 
 /// Names change only through the kernel, which can thus keep them. So do most attributes, but
 /// not how much memory a file takes
@@ -146,10 +147,30 @@ impl Shared {
         Ok(node.attr(ino.0))
     }
 
+    fn ttl(&self, argument: &[u8]) -> Result<Vec<u8>, Errno> {
+        let request = ttl::Request::from_bytes(argument).ok_or(Errno::EINVAL)?;
+        let ttl = self.tree.read().ttl(request.ino)?;
+        Ok(ttl::Request::answer(ttl, self.housekeeper.policy.ttl).to_vec())
+    }
+
+    /// The owner of a file can have it removed this way, which others are not to.
+    fn set_ttl(&self, argument: &[u8], uid: Option<u32>) -> Result<(), Errno> {
+        let request = ttl::Request::from_bytes(argument).ok_or(Errno::EINVAL)?;
+        let mut tree = self.tree.write();
+        let owner = tree.get(request.ino)?.uid;
+        if ![Some(0), Some(owner)].contains(&uid) {
+            return Err(Errno::EPERM);
+        }
+        tree.set_ttl(request.ino, request.ttl())?;
+        self.housekeeper.look();
+        Ok(())
+    }
+
     fn stats(&self) -> io::Result<Stats> {
         let mut files = Vec::new();
-        let mut directories = 0;
+        let (mut directories, mut own_ttl_files) = (0, 0);
         for node in self.tree.read().nodes() {
+            own_ttl_files += i64::from(node.ttl != Ttl::Default);
             match &node.body {
                 Body::File(file) => files.push(file.clone()),
                 Body::Directory(_) => directories += 1,
@@ -173,6 +194,7 @@ impl Shared {
             limit_bytes: self.store.limit() as i64,
             retention_bytes: policy.retention.unwrap_or(0) as i64,
             ttl_seconds: policy.ttl.map_or(0, |ttl| ttl.as_secs() as i64),
+            own_ttl_files,
             removed_files: load(&self.housekeeper.removed_files),
             removed_bytes: load(&self.housekeeper.removed_bytes),
             resident_bytes: stats::resident_bytes()?,
@@ -448,6 +470,9 @@ impl Filesystem for ZstdMemFs {
             && let Body::File(file) = &node.body
         {
             file.close();
+            if node.ttl != Ttl::Default {
+                self.0.housekeeper.look();
+            }
         }
         self.0.housekeeper.check();
         reply.ok();
@@ -488,21 +513,30 @@ impl Filesystem for ZstdMemFs {
 
     fn ioctl(
         &self,
-        _: &Request,
+        request: &Request,
         _: INodeNo,
         _: FileHandle,
         _: IoctlFlags,
         cmd: u32,
-        _: &[u8],
+        argument: &[u8],
         _: u32,
         reply: ReplyIoctl,
     ) {
-        if cmd != stats::IOCTL as u32 {
-            return reply.error(Errno::ENOTTY);
-        }
-        match self.0.stats() {
-            Ok(stats) => reply.ioctl(0, stats.as_bytes()),
-            Err(err) => reply.error(err.into()),
+        const STATS: u32 = stats::IOCTL as u32;
+        const GET_TTL: u32 = ttl::GET as u32;
+        const SET_TTL: u32 = ttl::SET as u32;
+        let result = match cmd {
+            STATS => match self.0.stats() {
+                Ok(stats) => Ok(stats.as_bytes().to_vec()),
+                Err(err) => Err(err.into()),
+            },
+            GET_TTL => self.0.ttl(argument),
+            SET_TTL => self.0.set_ttl(argument, request.uid()).map(|()| vec![]),
+            _ => Err(Errno::ENOTTY),
+        };
+        match result {
+            Ok(answer) => reply.ioctl(0, &answer),
+            Err(err) => reply.error(err),
         }
     }
 }

@@ -11,9 +11,10 @@ use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::daemon::log;
 use crate::store::Store;
-use crate::tree::{Removed, Tree};
+use crate::tree::{Idle, Removed, Tree};
 
-/// Which files to remove. By default, none. One that is open never is.
+/// Which files to remove, where they have no ttl of their own. By default, none. One that is open
+/// never is.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Policy {
     /// Those not used for this long
@@ -64,9 +65,14 @@ impl Housekeeper {
         if retention.is_some_and(|retention| self.store.used() > retention)
             || self.store.has_much_to_give_back()
         {
-            self.chores.lock().wanted = true;
-            self.wake.notify_one();
+            self.look();
         }
+    }
+
+    /// Have the files looked at, for there may be one that is due earlier than was known.
+    pub fn look(&self) {
+        self.chores.lock().wanted = true;
+        self.wake.notify_one();
     }
 
     /// Whether there is room for `bytes` more, after removing files for it if they may be.
@@ -116,35 +122,37 @@ impl Housekeeper {
     /// `room` bytes to be free. Returns when to look again.
     fn remove_unused(&self, room: u64) -> Option<Duration> {
         let Policy { ttl, retention } = self.policy;
-        if ttl.is_none() && retention.is_none() {
-            return None;
-        }
         let (now, idle) = {
             let tree = self.tree.read();
+            if ttl.is_none() && retention.is_none() && !tree.has_ttls() {
+                return None;
+            }
             (tree.now(), tree.idle())
         };
-        let mut count = 0;
-        let mut due = None;
-        if let Some(ttl) = ttl {
-            count = idle.partition_point(|file| file.used_at + ttl <= now);
-            // What is in use now is due no earlier than after a whole `ttl`
-            let next = idle.get(count);
-            due = Some(next.map_or(ttl, |file| file.used_at + ttl - now));
-        }
+        let expiry = |file: &Idle| Some(file.used_at + file.ttl.or(ttl)?);
+        let (mut unused, mut idle): (Vec<_>, Vec<_>) = idle
+            .into_iter()
+            .partition(|file| expiry(file).is_some_and(|expiry| expiry <= now));
+        let next = idle.iter().filter_map(expiry).min();
+        // What is in use now is due no earlier than after a whole `ttl`. If it has one of its
+        // own, that is looked at once it is closed
+        let due = next.map(|expiry| expiry - now).into_iter().chain(ttl).min();
         if let Some(retention) = retention {
             let most = retention.min(self.store.limit().saturating_sub(room));
-            let expired: u64 = idle[..count].iter().map(|file| file.allocated).sum();
+            let expired: u64 = unused.iter().map(|file| file.allocated).sum();
             let mut used = self.store.used().saturating_sub(expired);
             // Were the last one to go as well, a file too large to keep would be gone as soon
             // as it is written. That is unless another cannot be written otherwise
             let spared = usize::from(room == 0);
+            let mut count = 0;
             while used > most && count + spared < idle.len() {
                 used = used.saturating_sub(idle[count].allocated);
                 count += 1;
             }
+            unused.extend(idle.drain(..count));
         }
-        if count > 0 {
-            let (removed, contents) = self.tree.write().remove_idle(&idle[..count]);
+        if !unused.is_empty() {
+            let (removed, contents) = self.tree.write().remove_idle(&unused);
             self.removed_files.fetch_add(contents.len() as u64, Relaxed);
             let before = self.store.used();
             drop(contents);

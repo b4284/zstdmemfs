@@ -38,6 +38,8 @@ stats! {
     /// When files are removed for not being used, 0 being never
     ttl_seconds,
     retention_bytes,
+    /// How many files have a ttl of their own instead
+    own_ttl_files,
     /// What was removed for that since the mount
     removed_files,
     removed_bytes,
@@ -64,6 +66,19 @@ stats! {
     cached_blocks,
 }
 
+/// Why an `ioctl(2)` has just failed.
+pub fn ioctl_error() -> io::Error {
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOTTY) => not_ours(),
+        _ => err,
+    }
+}
+
+pub fn not_ours() -> io::Error {
+    io::Error::other("not on a zstdmemfs of this version")
+}
+
 pub const IOCTL: libc::Ioctl = libc::_IOR::<Stats>(b'z' as u32, 1);
 
 impl Stats {
@@ -75,11 +90,7 @@ impl Stats {
         if unsafe { libc::ioctl(file.as_raw_fd(), IOCTL, &mut stats) } == 0 {
             return Ok(stats);
         }
-        let err = io::Error::last_os_error();
-        Err(match err.raw_os_error() {
-            Some(libc::ENOTTY) => io::Error::other("not on a zstdmemfs of this version"),
-            _ => err,
-        })
+        Err(ioctl_error())
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -138,11 +149,16 @@ impl fmt::Display for Stats {
                 bytes(retention)
             ),
         };
+        let own_ttls = match self.own_ttl_files {
+            0 => String::new(),
+            1 => "; 1 file has a ttl of its own".into(),
+            files => format!("; {files} files have a ttl of their own"),
+        };
         let removed = match self.removed_files {
             0 => String::new(),
             files => format!("; removed {files} files of {}", bytes(self.removed_bytes)),
         };
-        line("kept", policy + &removed)?;
+        line("kept", policy + &own_ttls + &removed)?;
         line(
             "blocks",
             format!(
@@ -205,7 +221,7 @@ pub fn bytes(bytes: i64) -> String {
     format!("{value:.1} TiB")
 }
 
-fn duration(seconds: i64) -> String {
+pub fn duration(seconds: i64) -> String {
     for (unit, length) in [("d", 86400), ("h", 3600), ("m", 60)] {
         if seconds % length == 0 {
             return format!("{}{unit}", seconds / length);
